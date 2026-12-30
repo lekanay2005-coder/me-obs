@@ -4,13 +4,14 @@
   "version": "0.1.0",
   "description": "LumaCast Studio - AI live production studio (audio, AI audio engineer, video scenes, recording, streaming manager, podcast)",
   "workspaces": [
-    "apps/*"
+    "apps/*",
+    "packages/*"
   ],
   "scripts": {
     "dev": "npm run dev -w @lumacast/studio",
     "build": "npm run build -w @lumacast/studio",
     "preview": "npm run preview -w @lumacast/studio",
-    "typecheck": "npm run typecheck -w @lumacast/studio && npm run typecheck -w @lumacast/api",
+    "typecheck": "npm run typecheck -w @lumacast/captions && npm run typecheck -w @lumacast/bible && npm run typecheck -w @lumacast/studio && npm run typecheck -w @lumacast/api",
     "test": "npm run test -w @lumacast/studio && npm run test -w @lumacast/api",
     "api:dry-run": "npm run dry-run -w @lumacast/api"
   }

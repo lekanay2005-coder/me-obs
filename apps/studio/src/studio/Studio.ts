@@ -4,6 +4,19 @@
 import { AudioEngine, type MasterMeter } from '../audio/engine';
 import { AutoEngineer, type EngineerMode } from '../ai/engineer';
 import type { AnalysisFrame, ParamView } from '../audio/types';
+import {
+  CAPTION_LANGUAGES, DEFAULT_CAPTION_STYLE, applyRecognitionEvent, clearTrack, closeStaleInterims,
+  correctSegment as correctCaptionSegment, formatSrt, formatVtt, removeSegment as removeCaptionSegment,
+  type CaptionLanguageId, type CaptionMode, type CaptionSegment, type CaptionStyle, type RecognitionEvent,
+} from '@lumacast/captions';
+import {
+  canonicalBookName, formatReference, getChapter, parseReference, searchVerses,
+  type BibleDataset, type PassageVerse, type ScripturePassage,
+} from '@lumacast/bible';
+import { BUNDLED_TRANSLATIONS, ONLINE_TRANSLATIONS, datasetMeta, fetchBundledDataset, fetchOnlineChapter, parseImportedDataset, type TranslationEntry } from '../bible/library';
+import { browserSpeechSupported, createRecognizer, type CaptionRecognizer, type CaptionSourceId } from '../captions/speech';
+import { DEFAULT_SCRIPTURE_STYLE, drawOverlays, type LiveScripture, type OverlayDrawSpec, type ScriptureStyle, type ScriptureTemplate } from '../video/overlays';
+import { uid } from '../lib/id';
 import { normalizeRect, addScene as addSceneOp, createSource, createTextSource, defaultScenes, deleteScene as deleteSceneOp, duplicateScene as duplicateSceneOp, moveSource as moveSourceOp, removeSource as removeSourceOp, renameScene as renameSceneOp, updateSource as updateSourceOp, type Scene, type Source, type TransitionType } from '../video/scenes';
 import { MediaRegistry } from '../video/media';
 import { drawProgramFrame } from '../video/compositor';
@@ -21,11 +34,41 @@ import {
   acceptInvitation, changeMemberRoles, createEvent, createInvitation, createWorkspace, registerDevice,
   removeMember, revokeDevice, type EventConfig, type Invitation, type Member, type Permission, type RegisteredDevice, type Role, type Workspace,
 } from '../workspace/logic';
-import type { AudioMode, Notice, PodcastState, RecKey, RecorderMap, RecorderStatus, StudioState, TabId } from './types';
+import type { CaptionState, AudioMode, Notice, PodcastState, RecKey, RecorderMap, RecorderStatus, SavedScripture, ScriptureState, StudioState, TabId } from './types';
 
 const SETTINGS_KEY = 'lumacast.settings.v1';
 const WORKSPACE_KEY = 'lumacast.workspace.v1';
 const EVENTS_KEY = 'lumacast.events.v1';
+const CAPTIONS_KEY = 'lumacast.captions.v1';
+const BIBLE_KEY = 'lumacast.bible.v1';
+
+interface SavedCaptionPrefs {
+  enabled?: boolean;
+  showInPreview?: boolean;
+  language?: CaptionLanguageId;
+  mode?: CaptionMode;
+  style?: Partial<CaptionStyle>;
+  source?: CaptionSourceId;
+  httpUrl?: string;
+  segments?: CaptionSegment[];
+}
+
+interface SavedBiblePrefs {
+  translationId?: string;
+  compareId?: string;
+  template?: ScriptureTemplate;
+  style?: Partial<ScriptureStyle>;
+  favorites?: SavedScripture[];
+  recent?: string[];
+  eventList?: SavedScripture[];
+  bookId?: string;
+  chapter?: number;
+}
+
+interface StoredBibleRow {
+  id: string;
+  dataset: BibleDataset;
+}
 
 const IDLE_RECORDER: RecorderStatus = { active: false, startedAtMs: null, bytes: 0, error: null };
 const IDLE_RECORDERS: RecorderMap = {
@@ -80,10 +123,19 @@ export class Studio {
   private meterListeners = new Set<(m: MasterMeter) => void>();
   private bootPromise: Promise<void> | null = null;
   private programTick = 0;
+  private captionRecognizer: CaptionRecognizer | null = null;
+  private captionTick: ReturnType<typeof setInterval> | null = null;
+  /** HTTP recognizer bearer token. Held in memory only; never saved, logged or shown again. */
+  private captionHttpToken = '';
+  private bibleDatasets = new Map<string, BibleDataset>();
+  private onlineChapters = new Map<string, PassageVerse[]>();
+  private scriptureFadeTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor() {
     const scenes = defaultScenes();
     const settings = loadJson<Settings>(SETTINGS_KEY, {});
+    const capPrefs = loadJson<SavedCaptionPrefs>(CAPTIONS_KEY, {});
+    const bibPrefs = loadJson<SavedBiblePrefs>(BIBLE_KEY, {});
     const initialProfileId: ProfileId = settings.profileId && PROFILES[settings.profileId] ? settings.profileId : 'standard';
     this.state = {
       booted: false,
@@ -121,6 +173,47 @@ export class Studio {
       recorders: { ...IDLE_RECORDERS },
       streams: [],
       podcast: { active: false, startedAtMs: null, markers: [], episodes: [], processing: false, error: null },
+      captions: {
+        enabled: capPrefs.enabled ?? false,
+        showInPreview: capPrefs.showInPreview ?? true,
+        language: capPrefs.language && CAPTION_LANGUAGES[capPrefs.language] ? capPrefs.language : 'yo',
+        mode: capPrefs.mode === 'translate' ? 'translate' : 'verbatim',
+        style: { ...DEFAULT_CAPTION_STYLE, ...(capPrefs.style ?? {}) },
+        source: capPrefs.source === 'http' || capPrefs.source === 'simulated' ? capPrefs.source : 'browser',
+        httpUrl: capPrefs.httpUrl ?? 'http://127.0.0.1:8080/inference',
+        httpHasToken: false,
+        listening: false,
+        status: null,
+        limitation: null,
+        segments: Array.isArray(capPrefs.segments) ? capPrefs.segments.slice(-500) : [],
+        sessionStartMs: null,
+        browserSupported: browserSpeechSupported(),
+        error: null,
+      },
+      bible: {
+        translations: [...BUNDLED_TRANSLATIONS, ...ONLINE_TRANSLATIONS],
+        importedCount: 0,
+        translationId: bibPrefs.translationId ?? 'web',
+        compareId: bibPrefs.compareId ?? '',
+        query: '',
+        bookId: bibPrefs.bookId ?? 'JHN',
+        chapter: bibPrefs.chapter ?? 3,
+        selected: bibPrefs.bookId ? [] : [16],
+        passage: null,
+        comparePassage: null,
+        preview: null,
+        live: null,
+        template: bibPrefs.template === 'full-screen' ? 'full-screen' : 'lower-third',
+        style: { ...DEFAULT_SCRIPTURE_STYLE, ...(bibPrefs.style ?? {}) },
+        favorites: Array.isArray(bibPrefs.favorites) ? bibPrefs.favorites : [],
+        recent: Array.isArray(bibPrefs.recent) ? bibPrefs.recent.slice(0, 12) : [],
+        eventList: Array.isArray(bibPrefs.eventList) ? bibPrefs.eventList : [],
+        hits: [],
+        loading: false,
+        error: null,
+        loadedIds: [],
+        licenseNote: null,
+      },
       workspace: null,
       events: [],
       storage: { usage: 0, quota: 0 },
@@ -199,6 +292,7 @@ export class Studio {
     await this.refreshRecordings();
     await this.refreshEpisodes();
     await this.refreshStorage();
+    await this.loadBibleOnBoot();
     this.setState({ booted: true });
   }
 
@@ -517,6 +611,22 @@ export class Studio {
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
     drawProgramFrame(ctx, canvas.width, canvas.height, this.state.program, this.state.scenes, this.registry, performance.now());
+    drawOverlays(ctx, canvas.width, canvas.height, this.getOverlaySpec('program', performance.now()));
+  }
+
+  /** Overlay drawing spec for the preview or program canvas (scripture + captions). */
+  getOverlaySpec(kind: 'preview' | 'program', nowMs: number): OverlayDrawSpec {
+    const b = this.state.bible;
+    const c = this.state.captions;
+    return {
+      scripture: kind === 'program' ? b.live : b.preview,
+      scriptureStyle: b.style,
+      nowMs,
+      captionsEnabled: kind === 'preview' ? c.enabled && c.showInPreview : c.enabled,
+      captions: c.segments,
+      captionStyle: c.style,
+      captionNowMs: c.listening && c.sessionStartMs !== null ? nowMs - c.sessionStartMs : Number.MAX_SAFE_INTEGER,
+    };
   }
 
   /** Program output (video + master audio) for recording or one stream destination. */
@@ -972,6 +1082,708 @@ export class Studio {
     this.notify('Publishing package downloaded (metadata, chapters, audio file name). Upload the audio and artwork manually to Spotify for Creators or your RSS host.');
   }
 
+  // ---------------------------------------------------------------- live captions
+
+  private setCaption(patch: Partial<CaptionState>): void {
+    this.setState((s) => ({ captions: { ...s.captions, ...patch } }));
+  }
+
+  private saveCaptions(): void {
+    const c = this.state.captions;
+    saveJson(CAPTIONS_KEY, {
+      enabled: c.enabled,
+      showInPreview: c.showInPreview,
+      language: c.language,
+      mode: c.mode,
+      style: c.style,
+      source: c.source,
+      httpUrl: c.httpUrl,
+      segments: c.segments.slice(-200),
+    } satisfies SavedCaptionPrefs);
+  }
+
+  setCaptionEnabled(enabled: boolean): void {
+    this.setCaption({ enabled });
+    this.saveCaptions();
+  }
+
+  setCaptionShowInPreview(showInPreview: boolean): void {
+    this.setCaption({ showInPreview });
+    this.saveCaptions();
+  }
+
+  setCaptionLanguage(language: CaptionLanguageId): void {
+    if (!CAPTION_LANGUAGES[language]) return;
+    this.stopCaptionsIfListening('Language changed. Press Start listening to continue in the new language.');
+    this.setCaption({ language, limitation: null, error: null });
+    this.saveCaptions();
+  }
+
+  setCaptionMode(mode: CaptionMode): void {
+    this.stopCaptionsIfListening('Caption mode changed. Press Start listening to continue.');
+    this.setCaption({ mode, limitation: null, error: null });
+    this.saveCaptions();
+  }
+
+  setCaptionSource(source: CaptionSourceId): void {
+    this.stopCaptionsIfListening('Caption source changed. Press Start listening to continue.');
+    this.setCaption({ source, limitation: null, error: null });
+    this.saveCaptions();
+  }
+
+  setCaptionHttpUrl(httpUrl: string): void {
+    this.setCaption({ httpUrl });
+    this.saveCaptions();
+  }
+
+  /** Store a bearer token in memory only for the HTTP recognizer. It is never saved or logged. */
+  setCaptionHttpToken(token: string): void {
+    this.captionHttpToken = token.trim();
+    this.setCaption({ httpHasToken: this.captionHttpToken.length > 0 });
+  }
+
+  setCaptionStyle(patch: Partial<CaptionStyle>): void {
+    this.setCaption({ style: { ...this.state.captions.style, ...patch } });
+    this.saveCaptions();
+  }
+
+  private stopCaptionsIfListening(message: string): void {
+    if (this.state.captions.listening) {
+      this.stopCaptions();
+      this.notify(message, 'info');
+    }
+  }
+
+  async startCaptions(): Promise<void> {
+    if (this.state.captions.listening) return;
+    const c = this.state.captions;
+    const sessionStart = performance.now();
+    const rec = createRecognizer(
+      c.source,
+      { language: c.language, mode: c.mode, httpUrl: c.httpUrl, httpToken: this.captionHttpToken, chunkMs: 3000 },
+      {
+        onEvent: (ev) => this.onCaptionEvent(ev),
+        onStatus: (status) => {
+          if (this.state.captions.listening) this.setCaption({ status });
+        },
+        onError: (message, fatal) => {
+          this.setCaption({ limitation: message, error: message });
+          this.notify(message, fatal ? 'error' : 'warn');
+          if (fatal) this.stopCaptions();
+        },
+      },
+    );
+    this.captionRecognizer = rec;
+    this.setCaption({ listening: true, sessionStartMs: sessionStart, status: 'Starting…', limitation: null, error: null });
+    this.captionTick = setInterval(() => {
+      const cc = this.state.captions;
+      if (!cc.listening || cc.sessionStartMs === null) return;
+      const next = closeStaleInterims(cc.segments, performance.now() - cc.sessionStartMs, 1500);
+      if (next !== cc.segments) {
+        this.setCaption({ segments: next });
+        this.saveCaptions();
+      }
+    }, 400);
+    try {
+      await rec.start();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.captionRecognizer = null;
+      if (this.captionTick) {
+        clearInterval(this.captionTick);
+        this.captionTick = null;
+      }
+      this.setCaption({ listening: false, sessionStartMs: null, status: null, limitation: message, error: message });
+      this.notify(message, 'error');
+    }
+  }
+
+  stopCaptions(): void {
+    const rec = this.captionRecognizer;
+    this.captionRecognizer = null;
+    if (rec) {
+      try {
+        rec.stop();
+      } catch {
+        /* recognizer already stopped */
+      }
+    }
+    this.finishCaptionSession();
+  }
+
+  private finishCaptionSession(): void {
+    this.captionRecognizer = null;
+    if (this.captionTick) {
+      clearInterval(this.captionTick);
+      this.captionTick = null;
+    }
+    const c = this.state.captions;
+    if (!c.listening) return;
+    const segments = closeStaleInterims(c.segments, Number.MAX_SAFE_INTEGER, 0);
+    this.setCaption({ listening: false, status: 'Stopped', sessionStartMs: null, segments });
+    this.saveCaptions();
+    this.notify('Caption listening stopped.');
+  }
+
+  private onCaptionEvent(event: RecognitionEvent): void {
+    if (event.kind === 'end') {
+      this.finishCaptionSession();
+      return;
+    }
+    if (event.kind === 'error') {
+      this.setCaption({ limitation: event.message, error: event.message });
+      this.notify(event.message, event.fatal ? 'error' : 'warn');
+      if (event.fatal) this.stopCaptions();
+      return;
+    }
+    const c = this.state.captions;
+    if (!c.listening) return;
+    const segments = applyRecognitionEvent(c.segments, event, { language: c.language, mode: c.mode });
+    if (segments === c.segments) return;
+    const trimmed = segments.length > 500 ? segments.slice(-500) : segments;
+    const patch: Partial<CaptionState> = { segments: trimmed };
+    if (event.kind === 'final' && c.mode === 'translate' && !event.translation) {
+      patch.limitation = 'The recognizer did not return a translation. Captions stay in the recognised language and are marked "not translated".';
+    }
+    this.setCaption(patch);
+    this.saveCaptions();
+  }
+
+  editCaption(id: string, text: string): void {
+    const next = correctCaptionSegment(this.state.captions.segments, id, text);
+    this.setCaption({ segments: next });
+    this.saveCaptions();
+  }
+
+  deleteCaption(id: string): void {
+    this.setCaption({ segments: removeCaptionSegment(this.state.captions.segments, id) });
+    this.saveCaptions();
+  }
+
+  clearCaptions(): void {
+    if (this.state.captions.listening) {
+      this.notify('Stop listening before clearing the captions.', 'warn');
+      return;
+    }
+    this.setCaption({ segments: clearTrack(), error: null });
+    this.saveCaptions();
+  }
+
+  exportCaptions(format: 'srt' | 'vtt'): void {
+    const c = this.state.captions;
+    const cues = c.segments.filter((s) => s.final && s.text.trim()).length;
+    if (cues === 0) {
+      this.notify('No finished captions to export yet. Let the recogniser finish a sentence first.', 'warn');
+      return;
+    }
+    const content = format === 'srt' ? formatSrt(c.segments) : formatVtt(c.segments);
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const blob = new Blob([content], { type: format === 'srt' ? 'application/x-subrip;charset=utf-8' : 'text/vtt;charset=utf-8' });
+    downloadBlob(blob, `captions-${c.language}-${stamp}.${format}`);
+    this.notify(`Exported ${format === 'srt' ? 'SubRip (.srt)' : 'WebVTT (.vtt)'} captions: ${cues} cue${cues === 1 ? '' : 's'}.`);
+  }
+
+  // ---------------------------------------------------------------- Bible scripture library
+
+  private setBible(patch: Partial<ScriptureState>): void {
+    this.setState((s) => ({ bible: { ...s.bible, ...patch } }));
+  }
+
+  private saveBiblePrefs(): void {
+    const b = this.state.bible;
+    saveJson(BIBLE_KEY, {
+      translationId: b.translationId,
+      compareId: b.compareId,
+      template: b.template,
+      style: b.style,
+      favorites: b.favorites,
+      recent: b.recent,
+      eventList: b.eventList,
+      bookId: b.bookId,
+      chapter: b.chapter,
+    } satisfies SavedBiblePrefs);
+  }
+
+  private bibleMeta(id: string): TranslationEntry | undefined {
+    return this.state.bible.translations.find((t) => t.id === id);
+  }
+
+  /** Load a bundled dataset into memory (once). Imported datasets are loaded at boot. */
+  private async ensureDataset(id: string): Promise<BibleDataset | null> {
+    const cached = this.bibleDatasets.get(id);
+    if (cached) return cached;
+    const entry = this.bibleMeta(id);
+    if (!entry || entry.origin !== 'bundled' || !entry.path) return null;
+    try {
+      const ds = await fetchBundledDataset(entry.path);
+      this.bibleDatasets.set(id, ds);
+      const loadedIds = this.state.bible.loadedIds.includes(id) ? this.state.bible.loadedIds : [...this.state.bible.loadedIds, id];
+      this.setBible({ loadedIds });
+      return ds;
+    } catch (err) {
+      this.setBible({ error: err instanceof Error ? err.message : String(err) });
+      return null;
+    }
+  }
+
+  /** Chapter verses from a bundled, imported or online translation. */
+  private async getChapterVerses(id: string, bookId: string, chapter: number): Promise<{ verses: PassageVerse[]; bookName: string; error: string | null }> {
+    const entry = this.bibleMeta(id);
+    const bookName = canonicalBookName(bookId);
+    if (!entry) return { verses: [], bookName, error: 'That Bible translation is not available.' };
+    let ds = this.bibleDatasets.get(id);
+    if (!ds && entry.origin === 'bundled') ds = (await this.ensureDataset(id)) ?? undefined;
+    if (ds) {
+      const ch = getChapter(ds, bookId, chapter);
+      if (!ch) return { verses: [], bookName, error: `${bookName} ${chapter} is not in ${ds.name}.` };
+      return { verses: ch.verses, bookName: ch.bookName, error: null };
+    }
+    if (entry.origin === 'online') {
+      const key = `${id}:${bookId}:${chapter}`;
+      let verses = this.onlineChapters.get(key);
+      if (!verses) {
+        const fetched = await fetchOnlineChapter(id, bookId, chapter);
+        if (!fetched) {
+          return { verses: [], bookName, error: `Could not load ${bookName} ${chapter} from the online provider (${entry.name}). Check the internet connection or choose a bundled translation.` };
+        }
+        verses = fetched;
+        this.onlineChapters.set(key, verses);
+      }
+      return { verses, bookName, error: null };
+    }
+    return { verses: [], bookName, error: `${entry.name} is not loaded on this computer. Import the dataset again.` };
+  }
+
+  /** Build a passage from chapter verses and chosen verse numbers (empty = whole chapter). */
+  private buildPassageFromChapter(
+    entry: TranslationEntry,
+    bookId: string,
+    bookName: string,
+    chapter: number,
+    allVerses: PassageVerse[],
+    chosen: number[],
+  ): ScripturePassage | null {
+    const sorted = [...new Set(chosen)].filter((v) => Number.isInteger(v) && v >= 1 && v <= allVerses.length).sort((a, b) => a - b);
+    if (sorted.length === 0 && allVerses.length === 0) return null;
+    const verses = sorted.length > 0 ? sorted.map((n) => allVerses[n - 1]).filter(Boolean) : allVerses.slice();
+    if (verses.length === 0) return null;
+    const contiguous = sorted.length > 0 && sorted[sorted.length - 1] - sorted[0] === sorted.length - 1;
+    const reference = sorted.length === 0
+      ? formatReference(bookName, chapter)
+      : contiguous
+        ? formatReference(bookName, chapter, sorted[0], sorted[sorted.length - 1])
+        : `${bookName} ${chapter}:${sorted.join(', ')}`;
+    return {
+      translationId: entry.id,
+      translationName: entry.name,
+      license: entry.license,
+      bookId,
+      bookName,
+      chapter,
+      verseStart: sorted[0] ?? 1,
+      verseEnd: sorted[sorted.length - 1] ?? allVerses.length,
+      verses,
+      reference,
+      chapterVerses: allVerses.slice(),
+    };
+  }
+
+  /** Load a chapter (and optional verse range) in the selected translation(s). */
+  async openChapter(bookId: string, chapter: number, verseStart?: number, verseEnd?: number): Promise<void> {
+    const start = verseStart ?? null;
+    const end = verseEnd ?? verseStart ?? null;
+    this.setBible({ loading: true, error: null, hits: [] });
+    try {
+      const b = this.state.bible;
+      const id = b.translationId;
+      await this.ensureDataset(id);
+      const entry = this.bibleMeta(id);
+      if (!entry) {
+        this.setBible({ loading: false, error: 'That Bible translation is not available.', passage: null, comparePassage: null, hits: [] });
+        return;
+      }
+      const prim = await this.getChapterVerses(id, bookId, chapter);
+      if (prim.error) {
+        this.setBible({ loading: false, error: prim.error, passage: null, comparePassage: null, hits: [] });
+        return;
+      }
+      const chosen = start !== null ? Array.from({ length: Math.max(1, (end ?? start) - start + 1) }, (_, i) => start + i) : [];
+      const passage = this.buildPassageFromChapter(entry, bookId, prim.bookName, chapter, prim.verses, chosen);
+      if (!passage) {
+        this.setBible({ loading: false, error: 'No verses are available for that selection.', passage: null, comparePassage: null, hits: [] });
+        return;
+      }
+      let comparePassage: ScripturePassage | null = null;
+      const cid = b.compareId;
+      if (cid && cid !== id) {
+        await this.ensureDataset(cid);
+        const centry = this.bibleMeta(cid);
+        if (centry) {
+          const cm = await this.getChapterVerses(cid, bookId, chapter);
+          if (!cm.error) comparePassage = this.buildPassageFromChapter(centry, bookId, cm.bookName, chapter, cm.verses, chosen);
+        }
+      }
+      this.setBible({
+        loading: false,
+        error: null,
+        bookId,
+        chapter,
+        selected: chosen.filter((v) => v >= 1 && v <= prim.verses.length),
+        passage,
+        comparePassage,
+      });
+      this.saveBiblePrefs();
+    } catch (err) {
+      this.setBible({ loading: false, error: err instanceof Error ? err.message : String(err), passage: null, comparePassage: null, hits: [] });
+    }
+  }
+
+  setBibleQuery(query: string): void {
+    this.setBible({ query });
+  }
+
+  /** Search: a reference (John 3:16) opens the passage; other text runs a keyword search. */
+  async bibleSearch(rawQuery?: string): Promise<void> {
+    const query = (rawQuery ?? this.state.bible.query).trim();
+    const parsed = parseReference(query);
+    if (parsed.ok && parsed.bookId) {
+      this.recordRecent(query);
+      this.setBible({ query });
+      if (parsed.chapter === null) await this.openChapter(parsed.bookId, 1);
+      else await this.openChapter(parsed.bookId, parsed.chapter, parsed.verseStart ?? undefined, parsed.verseEnd ?? undefined);
+      if (this.state.bible.error === null && parsed.chapter !== null && parsed.verseStart !== null) {
+        this.setBible({ query: `${this.state.bible.passage?.reference ?? query}` });
+      }
+      return;
+    }
+    // Not a reference: keyword search in the loaded primary translation.
+    if (query.length < 2) {
+      this.setBible({ error: parsed.error ?? 'Type a reference or at least two letters to search.', hits: [] });
+      return;
+    }
+    const id = this.state.bible.translationId;
+    const entry = this.bibleMeta(id);
+    await this.ensureDataset(id);
+    const ds = this.bibleDatasets.get(id);
+    if (!ds) {
+      this.setBible({ hits: [], error: entry?.origin === 'online' ? 'Keyword search needs a bundled or imported translation. Choose WEB, KJV or an imported dataset.' : parsed.error ?? 'Search needs a loaded translation.' });
+      return;
+    }
+    const hits = searchVerses(ds, query, 50);
+    this.recordRecent(query);
+    this.setBible({ hits, error: hits.length === 0 ? `No verses in ${entry?.name ?? 'this translation'} contain “${query}”.` : null });
+  }
+
+  private recordRecent(query: string): void {
+    const q = query.trim();
+    if (!q) return;
+    const recent = [q, ...this.state.bible.recent.filter((r) => r.toLowerCase() !== q.toLowerCase())].slice(0, 12);
+    this.setBible({ recent });
+    this.saveBiblePrefs();
+  }
+
+  async setBibleTranslation(id: string): Promise<void> {
+    if (id === this.state.bible.translationId || !this.bibleMeta(id)) return;
+    // A translation cannot be compared with itself.
+    const compareId = this.state.bible.compareId === id ? '' : this.state.bible.compareId;
+    this.setBible({ translationId: id, compareId, licenseNote: null });
+    this.saveBiblePrefs();
+    const b = this.state.bible;
+    const sel = b.selected;
+    await this.openChapter(b.bookId, b.chapter, sel.length ? Math.min(...sel) : undefined, sel.length ? Math.max(...sel) : undefined);
+  }
+
+  async setBibleCompare(id: string): Promise<void> {
+    if (id === this.state.bible.translationId) {
+      this.notify('Choose a different translation for comparison.', 'warn');
+      return;
+    }
+    this.setBible({ compareId: id });
+    this.saveBiblePrefs();
+    const b = this.state.bible;
+    const sel = b.selected;
+    await this.openChapter(b.bookId, b.chapter, sel.length ? Math.min(...sel) : undefined, sel.length ? Math.max(...sel) : undefined);
+  }
+
+  /** Tick or untick a verse in the current chapter selection. */
+  selectVerse(verse: number, checked: boolean): void {
+    const b = this.state.bible;
+    const sel = checked ? [...new Set([...b.selected, verse])].sort((a, x) => a - x) : b.selected.filter((v) => v !== verse);
+    const entry = this.bibleMeta(b.translationId);
+    if (!entry || !b.passage?.chapterVerses) return;
+    const passage = this.buildPassageFromChapter(entry, b.bookId, b.passage.bookName, b.chapter, b.passage.chapterVerses, sel);
+    if (!passage) return;
+    const centry = b.compareId ? this.bibleMeta(b.compareId) : undefined;
+    const comparePassage = centry && b.comparePassage?.chapterVerses
+      ? this.buildPassageFromChapter(centry, b.bookId, b.comparePassage.bookName, b.chapter, b.comparePassage.chapterVerses, sel)
+      : b.comparePassage;
+    this.setBible({ selected: sel, passage, comparePassage });
+  }
+
+  private savedFromPassage(passage: ScripturePassage): SavedScripture {
+    return {
+      id: uid('verse'),
+      reference: passage.reference,
+      translationId: passage.translationId,
+      translationName: passage.translationName,
+      text: passage.verses.map((v) => `${v.verse}. ${v.text}`).join(' '),
+      addedAt: Date.now(),
+    };
+  }
+
+  addScriptureFavorite(): void {
+    const p = this.state.bible.passage;
+    if (!p) {
+      this.notify('Open a verse first.', 'warn');
+      return;
+    }
+    if (this.state.bible.favorites.some((f) => f.reference === p.reference && f.translationId === p.translationId)) {
+      this.notify('This verse is already in your favourites.', 'warn');
+      return;
+    }
+    const favorites = [this.savedFromPassage(p), ...this.state.bible.favorites].slice(0, 80);
+    this.setBible({ favorites });
+    this.saveBiblePrefs();
+    this.notify(`Saved “${p.reference}” (${p.translationName}) to favourites.`);
+  }
+
+  removeScriptureFavorite(id: string): void {
+    this.setBible({ favorites: this.state.bible.favorites.filter((f) => f.id !== id) });
+    this.saveBiblePrefs();
+  }
+
+  addPassageToEventList(): void {
+    const p = this.state.bible.passage;
+    if (!p) {
+      this.notify('Open a verse first.', 'warn');
+      return;
+    }
+    if (this.state.bible.eventList.some((f) => f.reference === p.reference && f.translationId === p.translationId)) {
+      this.notify('This verse is already in the event verse list.', 'warn');
+      return;
+    }
+    const eventList = [...this.state.bible.eventList, this.savedFromPassage(p)];
+    this.setBible({ eventList });
+    this.saveBiblePrefs();
+    this.notify(`Added “${p.reference}” to the event verse list.`);
+  }
+
+  removeFromEventList(id: string): void {
+    this.setBible({ eventList: this.state.bible.eventList.filter((f) => f.id !== id) });
+    this.saveBiblePrefs();
+  }
+
+  clearRecentSearches(): void {
+    this.setBible({ recent: [] });
+    this.saveBiblePrefs();
+  }
+
+  /** Load a saved verse from favourites, recent or the event list in the given translation. */
+  async openSavedScripture(item: { reference: string; translationId: string }): Promise<void> {
+    this.setBible({ query: item.reference });
+    if (this.bibleMeta(item.translationId) && item.translationId !== this.state.bible.translationId) {
+      await this.setBibleTranslation(item.translationId);
+    }
+    await this.bibleSearch(item.reference);
+  }
+
+  previewScripture(): void {
+    const b = this.state.bible;
+    if (!b.passage) {
+      this.notify('Search and open a verse first.', 'warn');
+      return;
+    }
+    const preview: LiveScripture = {
+      passage: b.passage,
+      comparePassage: b.comparePassage,
+      template: b.template,
+      startedAtMs: performance.now(),
+      fadeOutAtMs: null,
+    };
+    this.setBible({ preview });
+    this.notify(`“${b.passage.reference}” is on the production preview (${b.template === 'lower-third' ? 'lower third' : 'full screen'}). It is not live yet.`);
+  }
+
+  previewLiveScripture(): void {
+    const b = this.state.bible;
+    const passage = b.passage ?? b.live?.passage ?? null;
+    if (!passage) {
+      this.notify('Search and open a verse first.', 'warn');
+      return;
+    }
+    this.setBible({
+      preview: {
+        passage,
+        comparePassage: b.passage ? b.comparePassage : b.live?.comparePassage ?? null,
+        template: b.template,
+        startedAtMs: performance.now(),
+        fadeOutAtMs: null,
+      },
+    });
+  }
+
+  removePreviewScripture(): void {
+    this.setBible({ preview: null });
+  }
+
+  takeScriptureLive(): void {
+    const b = this.state.bible;
+    const source = b.preview ?? (b.passage ? { passage: b.passage, comparePassage: b.comparePassage } : null);
+    if (!source) {
+      this.notify('Search and open a verse first, then preview it.', 'warn');
+      return;
+    }
+    if (this.scriptureFadeTimer) {
+      clearTimeout(this.scriptureFadeTimer);
+      this.scriptureFadeTimer = null;
+    }
+    const live: LiveScripture = {
+      passage: source.passage,
+      comparePassage: source.comparePassage,
+      template: b.template,
+      startedAtMs: performance.now(),
+      fadeOutAtMs: null,
+    };
+    this.setBible({ preview: null, live });
+    this.notify(`“${source.passage.reference}” (${source.passage.translationName}) is live on the program output.`);
+  }
+
+  removeLiveScripture(): void {
+    const live = this.state.bible.live;
+    if (!live || live.fadeOutAtMs !== null) return;
+    this.setBible({ live: { ...live, fadeOutAtMs: performance.now() } });
+    const ms = Math.max(1, this.state.bible.style.fadeMs) + 80;
+    this.scriptureFadeTimer = setTimeout(() => {
+      this.scriptureFadeTimer = null;
+      this.setBible({ live: null });
+    }, ms);
+    this.notify('Scripture is fading out of the program output.');
+  }
+
+  setScriptureTemplate(template: ScriptureTemplate): void {
+    const b = this.state.bible;
+    this.setBible({
+      template,
+      preview: b.preview ? { ...b.preview, template } : null,
+      live: b.live ? { ...b.live, template } : null,
+    });
+    this.saveBiblePrefs();
+  }
+
+  setScriptureStyle(patch: Partial<ScriptureStyle>): void {
+    this.setBible({ style: { ...this.state.bible.style, ...patch } });
+    this.saveBiblePrefs();
+  }
+
+  /** Import an authorised Bible dataset file and keep it on this computer for offline use. */
+  async importBibleFile(file: File): Promise<void> {
+    if (file.size > 25 * 1024 * 1024) {
+      this.notify('The Bible file is larger than the 25 MB import limit.', 'error');
+      return;
+    }
+    try {
+      const raw: unknown = JSON.parse(await file.text());
+      const fallbackId = file.name.replace(/\.[^.]+$/, '').toLowerCase().replace(/[^a-z0-9_-]/g, '-');
+      const { dataset, error } = parseImportedDataset(raw, { id: fallbackId, name: '', license: '' });
+      if (!dataset) {
+        this.notify(`Import failed: ${error}`, 'error');
+        return;
+      }
+      const existing = this.state.bible.translations.find((t) => t.id === dataset.id);
+      if (existing && existing.origin !== 'imported') {
+        this.notify(`Import failed: the id “${dataset.id}” belongs to a built-in translation. Use a different id in the file.`, 'error');
+        return;
+      }
+      await idbPut('bibles', { id: dataset.id, dataset } satisfies StoredBibleRow);
+      this.bibleDatasets.set(dataset.id, dataset);
+      const entry: TranslationEntry = { ...datasetMeta(dataset), origin: 'imported' };
+      const translations = existing
+        ? this.state.bible.translations.map((t) => (t.id === dataset.id ? entry : t))
+        : [...this.state.bible.translations, entry];
+      const loadedIds = this.state.bible.loadedIds.includes(dataset.id) ? this.state.bible.loadedIds : [...this.state.bible.loadedIds, dataset.id];
+      const compareId = this.state.bible.compareId === dataset.id ? '' : this.state.bible.compareId;
+      this.setBible({
+        translations,
+        loadedIds,
+        importedCount: translations.filter((t) => t.origin === 'imported').length,
+        translationId: dataset.id,
+        compareId,
+        error: null,
+        licenseNote: `Imported dataset: ${dataset.name}. Licence recorded by the operator: ${dataset.license}. Source: ${dataset.source}.`,
+      });
+      this.saveBiblePrefs();
+      const b = this.state.bible;
+      const sel = b.selected;
+      await this.openChapter(b.bookId, b.chapter, sel.length ? Math.min(...sel) : undefined, sel.length ? Math.max(...sel) : undefined);
+      // The imported text may not contain the current chapter. Open its first book instead.
+      if (this.state.bible.error && dataset.books.length > 0) {
+        const first = dataset.books[0];
+        await this.openChapter(first.id, 1);
+      }
+      this.notify(`Imported “${dataset.name}” (${dataset.books.length} books, licence: ${dataset.license}). It is stored on this computer and works offline.`);
+    } catch (err) {
+      this.notify(`Import failed: ${err instanceof Error ? err.message : String(err)}`, 'error');
+    }
+  }
+
+  async removeImportedTranslation(id: string): Promise<void> {
+    const entry = this.bibleMeta(id);
+    if (!entry || entry.origin !== 'imported') return;
+    try {
+      await idbDelete('bibles', id);
+    } catch {
+      /* storage may be blocked */
+    }
+    this.bibleDatasets.delete(id);
+    const translations = this.state.bible.translations.filter((t) => t.id !== id);
+    const loadedIds = this.state.bible.loadedIds.filter((x) => x !== id);
+    const b = this.state.bible;
+    this.setBible({
+      translations,
+      loadedIds,
+      importedCount: translations.filter((t) => t.origin === 'imported').length,
+      translationId: b.translationId === id ? 'web' : b.translationId,
+      compareId: b.compareId === id ? '' : b.compareId,
+      licenseNote: null,
+    });
+    if (this.state.bible.compareId === this.state.bible.translationId) this.setBible({ compareId: '' });
+    this.saveBiblePrefs();
+    const nb = this.state.bible;
+    await this.openChapter(nb.bookId, nb.chapter, nb.selected.length ? Math.min(...nb.selected) : undefined, nb.selected.length ? Math.max(...nb.selected) : undefined);
+    this.notify(`Removed the imported dataset “${entry.name}”.`);
+  }
+
+  private async loadBibleOnBoot(): Promise<void> {
+    try {
+      let translations = this.state.bible.translations;
+      const loadedIds = [...this.state.bible.loadedIds];
+      try {
+        const rows = await idbAll<StoredBibleRow>('bibles');
+        for (const row of rows) {
+          const ds = row?.dataset;
+          if (!ds || typeof ds.id !== 'string' || !Array.isArray(ds.books)) continue;
+          this.bibleDatasets.set(ds.id, ds);
+          const entry: TranslationEntry = { ...datasetMeta(ds), origin: 'imported' };
+          translations = translations.some((t) => t.id === entry.id) ? translations.map((t) => (t.id === entry.id ? entry : t)) : [...translations, entry];
+          if (!loadedIds.includes(ds.id)) loadedIds.push(ds.id);
+        }
+      } catch {
+        /* storage may be blocked; continue with bundled translations */
+      }
+      this.setBible({ translations, loadedIds, importedCount: translations.filter((t) => t.origin === 'imported').length });
+      if (!this.bibleMeta(this.state.bible.translationId)) {
+        this.setBible({ translationId: 'web', compareId: '' });
+      } else if (this.state.bible.compareId === this.state.bible.translationId) {
+        this.setBible({ compareId: '' });
+      }
+      const b = this.state.bible;
+      const sel = b.selected;
+      await this.openChapter(b.bookId, b.chapter, sel.length ? Math.min(...sel) : undefined, sel.length ? Math.max(...sel) : undefined);
+    } catch {
+      this.setBible({ error: 'The Bible library could not load on start-up. Open the Bible tab to try again.' });
+    }
+  }
+
   // ---------------------------------------------------------------- workspace, team, events
 
   private persistWorkspace(ws: Workspace | null, events = this.state.events): void {
@@ -1089,10 +1901,15 @@ export class Studio {
     const preview = scene?.id ?? this.state.scenes[0]?.id ?? this.state.previewSceneId;
     this.engineer.setMode(ev.aiMode);
     this.saveSettings();
+    this.setCaption({
+      language: ev.captionLanguage ?? this.state.captions.language,
+      mode: ev.captionMode ?? this.state.captions.mode,
+    });
+    this.saveCaptions();
     this.setState((s) => ({ selectedAudioDevice: ev.audioDevice || s.selectedAudioDevice, previewSceneId: preview }));
     this.saveSettings();
     const memberCount = this.state.workspace?.members.length ?? 0;
-    this.notify(`Event "${ev.name}" loaded: AI mode, preview scene and audio device are set. Microphones, cameras and streaming are never started automatically. Notification would go to ${memberCount} member${memberCount === 1 ? '' : 's'} at the scheduled time.`, 'info');
+    this.notify(`Event "${ev.name}" loaded: AI mode, caption language and mode, preview scene and audio device are set. Microphones, cameras and streaming are never started automatically. Notification would go to ${memberCount} member${memberCount === 1 ? '' : 's'} at the scheduled time.`, 'info');
   }
 
   members(): Member[] {

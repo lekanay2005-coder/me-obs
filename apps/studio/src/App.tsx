@@ -10,6 +10,8 @@ import { AiView } from './components/AiView';
 import { StreamView } from './components/StreamView';
 import { RecordView } from './components/RecordView';
 import { PodcastView } from './components/PodcastView';
+import { CaptionsView } from './components/CaptionsView';
+import { BibleView } from './components/BibleView';
 import { TeamView } from './components/TeamView';
 
 const TABS: { id: TabId; label: string }[] = [
@@ -19,6 +21,8 @@ const TABS: { id: TabId; label: string }[] = [
   { id: 'stream', label: 'Stream' },
   { id: 'record', label: 'Record' },
   { id: 'podcast', label: 'Podcast' },
+  { id: 'captions', label: 'Captions' },
+  { id: 'bible', label: 'Bible' },
   { id: 'team', label: 'Team & Events' },
 ];
 
@@ -55,6 +59,8 @@ export default function App() {
     if (id === 'stream' && liveStreams > 0) return <span className="tab-badge tab-badge-live">{liveStreams}</span>;
     if (id === 'record' && anyRec && !s.recorders.podcast.active) return <span className="tab-badge tab-badge-live">REC</span>;
     if (id === 'podcast' && s.recorders.podcast.active) return <span className="tab-badge tab-badge-live">REC</span>;
+    if (id === 'captions' && s.captions.listening) return <span className="tab-badge tab-badge-live">LIVE</span>;
+    if (id === 'bible' && s.bible.live) return <span className="tab-badge tab-badge-live">ON</span>;
     return null;
   };
 
@@ -82,6 +88,8 @@ export default function App() {
             {anyRec && <Badge tone="live">RECORDING</Badge>}
             {realLive > 0 && <Badge tone="live">LIVE · {realLive}</Badge>}
             {liveStreams > realLive && <Badge tone="sim">SIMULATED LIVE · {liveStreams - realLive}</Badge>}
+            {s.captions.enabled && s.captions.listening && <Badge tone="live">CAPTIONS · {s.captions.language === 'yo' ? 'YORUBA' : 'PIDGIN'}</Badge>}
+            {s.bible.live && <Badge tone="live">SCRIPTURE ON AIR</Badge>}
             {s.ai.mode !== 'off' && engineRunning && (
               <Badge tone={s.ai.mode === 'auto' ? 'ok' : 'info'}>{s.ai.mode === 'auto' ? 'AUTO ENGINEER' : 'AI ASSISTANT'}</Badge>
             )}
@@ -125,6 +133,8 @@ export default function App() {
         {s.tab === 'stream' && <StreamView />}
         {s.tab === 'record' && <RecordView />}
         {s.tab === 'podcast' && <PodcastView />}
+        {s.tab === 'captions' && <CaptionsView />}
+        {s.tab === 'bible' && <BibleView />}
         {s.tab === 'team' && <TeamView />}
         {recCount > 0 && s.tab !== 'produce' && (
           <div className="rec-hint">

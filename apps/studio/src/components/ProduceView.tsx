@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { studio, useStudio } from '../useStudio';
 import { drawScene } from '../video/compositor';
+import { drawOverlays } from '../video/overlays';
 import type { Source } from '../video/scenes';
 import { Badge, Empty, Note, Panel, Slider, Toggle } from './ui';
 
@@ -16,6 +17,8 @@ function PreviewCanvas(props: { sceneId: string }) {
       if (!ctx) return;
       const scene = studio.getSnapshot().scenes.find((s) => s.id === props.sceneId);
       drawScene(ctx, c.width, c.height, scene, studio.registry);
+      const now = performance.now();
+      drawOverlays(ctx, c.width, c.height, studio.getOverlaySpec('preview', now));
     };
     raf = requestAnimationFrame(draw);
     return () => cancelAnimationFrame(raf);
