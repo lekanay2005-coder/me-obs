@@ -1,0 +1,16 @@
+name = "lumacast-api"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+
+# Create the database once, then replace database_id with the id printed by
+#   npx wrangler d1 create lumacast
+# and apply the schema:
+#   npx wrangler d1 execute lumacast --remote --file=migrations/0001_init.sql
+[[d1_databases]]
+binding = "DB"
+database_name = "lumacast"
+database_id = "00000000-0000-0000-0000-000000000000"
+
+[vars]
+# Comma-separated list of allowed browser origins. "*" is only for local development.
+ALLOWED_ORIGINS = "*"
