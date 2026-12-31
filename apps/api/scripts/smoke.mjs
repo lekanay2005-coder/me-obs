@@ -1,6 +1,7 @@
 // Local API smoke test: runs the real Worker with `wrangler dev --local` against a
-// fresh local D1 database, then checks the main auth, workspace, invitation, role
-// and event routes over HTTP. No Cloudflare account or network access is needed.
+// fresh local D1 database, then checks the main auth, workspace, invitation, role,
+// device and event routes (save, update, delete, role change, device register/revoke,
+// invitation revoke) over HTTP. No Cloudflare account or network access is needed.
 //
 // Run with: npm run api:smoke
 
@@ -128,10 +129,14 @@ async function main() {
     const ownerEmail = `owner-${stamp}@smoke.test`;
     const monitorEmail = `monitor-${stamp}@smoke.test`;
     const password = 'smoke-password-123';
+    let ownerId = '';
+    let monitorId = '';
     let ownerToken = '';
     let monitorToken = '';
     let workspaceId = '';
     let inviteCode = '';
+    let eventId = '';
+    let deviceId = '';
 
     await check('health responds', async () => {
       const r = await api('GET', '/api/health');
@@ -143,6 +148,7 @@ async function main() {
       expect(r.status === 201, `expected 201, got ${r.status}`, r.data);
       expect(typeof r.data?.token === 'string' && r.data.token.length > 10, 'missing token', r.data);
       ownerToken = r.data.token;
+      ownerId = r.data.account?.id;
     });
 
     await check('create workspace', async () => {
@@ -164,6 +170,7 @@ async function main() {
       const reg = await api('POST', '/api/auth/register', { name: 'Monitor', email: monitorEmail, password });
       expect(reg.status === 201, `register expected 201, got ${reg.status}`, reg.data);
       monitorToken = reg.data.token;
+      monitorId = reg.data.account?.id;
       const r = await api('POST', '/api/invitations/accept', { code: inviteCode }, monitorToken);
       expect(r.status === 200, `accept expected 200, got ${r.status}`, r.data);
       expect(r.data?.workspaceId === workspaceId, 'accepted workspace id mismatch', r.data);
@@ -185,6 +192,7 @@ async function main() {
       expect(r.status === 201, `expected 201, got ${r.status}`, r.data);
       expect(typeof r.data?.event?.id === 'string' && r.data.event.id.startsWith('evt_'), 'event id missing', r.data);
       expect(r.data.event.name === 'Smoke Service', 'event name mismatch', r.data);
+      eventId = r.data.event.id;
     });
 
     await check('monitor reads workspace with server roles and event', async () => {
@@ -199,6 +207,120 @@ async function main() {
     await check('used invite code is rejected (409 or 410)', async () => {
       const r = await api('POST', '/api/invitations/accept', { code: inviteCode }, monitorToken);
       expect(r.status === 409 || r.status === 410, `expected 409 or 410, got ${r.status}`, r.data);
+    });
+
+    await check('monitor is blocked from updating the event (403)', async () => {
+      const r = await api('PUT', `/api/workspaces/${workspaceId}/events/${eventId}`, { name: 'Hacked Event' }, monitorToken);
+      expect(r.status === 403, `expected 403, got ${r.status}`, r.data);
+    });
+
+    await check('owner updates the event', async () => {
+      const r = await api('PUT', `/api/workspaces/${workspaceId}/events/${eventId}`, { name: 'Smoke Service Updated', date: '2027-01-04' }, ownerToken);
+      expect(r.status === 200, `expected 200, got ${r.status}`, r.data);
+      expect(r.data?.event?.id === eventId, 'event id changed', r.data);
+      expect(r.data?.event?.name === 'Smoke Service Updated', 'event name not updated', r.data);
+    });
+
+    await check('updated event is listed', async () => {
+      const r = await api('GET', `/api/workspaces/${workspaceId}`, undefined, ownerToken);
+      expect(r.status === 200, `expected 200, got ${r.status}`, r.data);
+      const evt = r.data?.events?.find((e) => e.id === eventId);
+      expect(evt?.name === 'Smoke Service Updated', 'updated event not listed', r.data?.events);
+      expect(evt?.date === '2027-01-04', 'updated event date not saved', evt);
+    });
+
+    await check('monitor is blocked from deleting the event (403)', async () => {
+      const r = await api('DELETE', `/api/workspaces/${workspaceId}/events/${eventId}`, undefined, monitorToken);
+      expect(r.status === 403, `expected 403, got ${r.status}`, r.data);
+    });
+
+    await check('owner deletes the event', async () => {
+      const r = await api('DELETE', `/api/workspaces/${workspaceId}/events/${eventId}`, undefined, ownerToken);
+      expect(r.status === 200 && r.data?.ok === true, `expected 200 ok, got ${r.status}`, r.data);
+      const list = await api('GET', `/api/workspaces/${workspaceId}`, undefined, ownerToken);
+      expect(list.data?.events?.length === 0, 'deleted event still listed', list.data?.events);
+    });
+
+    await check('deleting a missing event fails (404)', async () => {
+      const r = await api('DELETE', `/api/workspaces/${workspaceId}/events/${eventId}`, undefined, ownerToken);
+      expect(r.status === 404, `expected 404, got ${r.status}`, r.data);
+    });
+
+    await check('monitor is blocked from changing roles (403)', async () => {
+      const r = await api('PATCH', `/api/workspaces/${workspaceId}/members/${monitorId}`, { roles: ['admin'] }, monitorToken);
+      expect(r.status === 403, `expected 403, got ${r.status}`, r.data);
+    });
+
+    await check('owner role cannot be changed (403)', async () => {
+      const r = await api('PATCH', `/api/workspaces/${workspaceId}/members/${ownerId}`, { roles: ['admin'] }, ownerToken);
+      expect(r.status === 403, `expected 403, got ${r.status}`, r.data);
+    });
+
+    await check('owner changes member role', async () => {
+      const r = await api('PATCH', `/api/workspaces/${workspaceId}/members/${monitorId}`, { roles: ['audio-engineer'] }, ownerToken);
+      expect(r.status === 200, `expected 200, got ${r.status}`, r.data);
+      expect(Array.isArray(r.data?.roles) && r.data.roles.includes('audio-engineer'), 'new roles missing', r.data);
+      const view = await api('GET', `/api/workspaces/${workspaceId}`, undefined, monitorToken);
+      expect(view.data?.workspace?.myRoles?.includes('audio-engineer'), 'myRoles not updated', view.data?.workspace);
+      expect(!view.data?.workspace?.myRoles?.includes('remote-monitor'), 'old role still present', view.data?.workspace);
+    });
+
+    await check('owner registers a device', async () => {
+      const r = await api('POST', `/api/workspaces/${workspaceId}/devices`, { name: 'Stage Camera', kind: 'camera' }, ownerToken);
+      expect(r.status === 201, `expected 201, got ${r.status}`, r.data);
+      expect(typeof r.data?.device?.id === 'string' && r.data.device.id.startsWith('dev_'), 'device id missing', r.data);
+      expect(r.data.device.revoked === 0, 'new device must not be revoked', r.data.device);
+      deviceId = r.data.device.id;
+    });
+
+    await check('member without device permission is blocked (403)', async () => {
+      const r = await api('POST', `/api/workspaces/${workspaceId}/devices`, { name: 'Extra Camera', kind: 'camera' }, monitorToken);
+      expect(r.status === 403, `expected 403, got ${r.status}`, r.data);
+    });
+
+    await check('non-owner is blocked from revoking a device (403)', async () => {
+      const r = await api('DELETE', `/api/workspaces/${workspaceId}/devices/${deviceId}`, undefined, monitorToken);
+      expect(r.status === 403, `expected 403, got ${r.status}`, r.data);
+    });
+
+    await check('owner revokes the device', async () => {
+      const r = await api('DELETE', `/api/workspaces/${workspaceId}/devices/${deviceId}`, undefined, ownerToken);
+      expect(r.status === 200 && r.data?.ok === true, `expected 200 ok, got ${r.status}`, r.data);
+      const view = await api('GET', `/api/workspaces/${workspaceId}`, undefined, ownerToken);
+      const dev = view.data?.devices?.find((d) => d.id === deviceId);
+      expect(dev && dev.revoked === 1, 'device not marked revoked', view.data?.devices);
+    });
+
+    const revokedEmail = `revoked-${stamp}@smoke.test`;
+    let revokedInviteId = '';
+    let revokedInviteCode = '';
+
+    await check('owner creates a second invitation', async () => {
+      const r = await api('POST', `/api/workspaces/${workspaceId}/invitations`, { email: revokedEmail, roles: ['remote-monitor'] }, ownerToken);
+      expect(r.status === 201, `expected 201, got ${r.status}`, r.data);
+      expect(typeof r.data?.invitation?.id === 'string', 'invitation id missing', r.data);
+      revokedInviteId = r.data.invitation.id;
+      revokedInviteCode = r.data.invitation.code;
+    });
+
+    await check('non-owner is blocked from revoking an invitation (403)', async () => {
+      const r = await api('DELETE', `/api/workspaces/${workspaceId}/invitations/${revokedInviteId}`, undefined, monitorToken);
+      expect(r.status === 403, `expected 403, got ${r.status}`, r.data);
+    });
+
+    await check('owner revokes the invitation', async () => {
+      const r = await api('DELETE', `/api/workspaces/${workspaceId}/invitations/${revokedInviteId}`, undefined, ownerToken);
+      expect(r.status === 200 && r.data?.ok === true, `expected 200 ok, got ${r.status}`, r.data);
+      const view = await api('GET', `/api/workspaces/${workspaceId}`, undefined, ownerToken);
+      const inv = view.data?.invitations?.find((i) => i.id === revokedInviteId);
+      expect(inv?.status === 'revoked', 'invitation not marked revoked', view.data?.invitations);
+    });
+
+    await check('revoked invite code is rejected (410)', async () => {
+      const reg = await api('POST', '/api/auth/register', { name: 'Revoked', email: revokedEmail, password });
+      expect(reg.status === 201, `register expected 201, got ${reg.status}`, reg.data);
+      const r = await api('POST', '/api/invitations/accept', { code: revokedInviteCode }, reg.data.token);
+      expect(r.status === 410, `expected 410, got ${r.status}`, r.data);
     });
   } catch (error) {
     failures.push('setup');
