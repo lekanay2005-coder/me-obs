@@ -31,16 +31,18 @@ import { describeMediaError, listDevices, probeHardware } from '../lib/hardware'
 import { idbAll, idbDelete, idbPut, loadJson, saveJson, storageEstimate } from '../lib/storage';
 import { chooseProfile, PROFILES, type ProfileId } from '../profiles';
 import {
-  acceptInvitation, changeMemberRoles, createEvent, createInvitation, createWorkspace, registerDevice,
+  acceptInvitation, can as canDo, changeMemberRoles, createEvent, createInvitation, createWorkspace, findInvitationByCode, registerDevice,
   removeMember, revokeDevice, type EventConfig, type Invitation, type Member, type Permission, type RegisteredDevice, type Role, type Workspace,
 } from '../workspace/logic';
-import type { CaptionState, AudioMode, Notice, PodcastState, RecKey, RecorderMap, RecorderStatus, SavedScripture, ScriptureState, StudioState, TabId } from './types';
+import { CloudApi, CloudApiError, isOfflineError, mapCloudWorkspace, type CloudAccount } from '../workspace/cloud';
+import type { CaptionState, AudioMode, CloudState, Notice, PodcastState, RecKey, RecorderMap, RecorderStatus, SavedScripture, ScriptureState, StudioState, TabId, WorkspaceMode } from './types';
 
 const SETTINGS_KEY = 'lumacast.settings.v1';
 const WORKSPACE_KEY = 'lumacast.workspace.v1';
 const EVENTS_KEY = 'lumacast.events.v1';
 const CAPTIONS_KEY = 'lumacast.captions.v1';
 const BIBLE_KEY = 'lumacast.bible.v1';
+const CLOUD_KEY = 'lumacast.cloud.v1';
 
 interface SavedCaptionPrefs {
   enabled?: boolean;
@@ -68,6 +70,29 @@ interface SavedBiblePrefs {
 interface StoredBibleRow {
   id: string;
   dataset: BibleDataset;
+}
+
+interface SavedCloud {
+  mode?: WorkspaceMode;
+  apiUrl?: string;
+  token?: string;
+  workspaceId?: string;
+  account?: CloudAccount;
+}
+
+function inviteCodeFromUrl(): string | null {
+  try {
+    if (typeof window === 'undefined') return null;
+    const code = new URLSearchParams(window.location.search).get('invite');
+    return code && code.trim() ? code.trim().toUpperCase() : null;
+  } catch {
+    return null;
+  }
+}
+
+function defaultApiUrl(): string {
+  const env = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;
+  return (env?.VITE_LUMACAST_API_URL ?? '').trim();
 }
 
 const IDLE_RECORDER: RecorderStatus = { active: false, startedAtMs: null, bytes: 0, error: null };
@@ -130,12 +155,16 @@ export class Studio {
   private bibleDatasets = new Map<string, BibleDataset>();
   private onlineChapters = new Map<string, PassageVerse[]>();
   private scriptureFadeTimer: ReturnType<typeof setTimeout> | null = null;
+  /** Cloud session token. Kept only for the configured API and removed on sign-out. */
+  private cloudToken = '';
 
   constructor() {
     const scenes = defaultScenes();
     const settings = loadJson<Settings>(SETTINGS_KEY, {});
     const capPrefs = loadJson<SavedCaptionPrefs>(CAPTIONS_KEY, {});
     const bibPrefs = loadJson<SavedBiblePrefs>(BIBLE_KEY, {});
+    const cloudPrefs = loadJson<SavedCloud>(CLOUD_KEY, {});
+    this.cloudToken = cloudPrefs.token ?? '';
     const initialProfileId: ProfileId = settings.profileId && PROFILES[settings.profileId] ? settings.profileId : 'standard';
     this.state = {
       booted: false,
@@ -216,6 +245,18 @@ export class Studio {
       },
       workspace: null,
       events: [],
+      cloud: {
+        mode: cloudPrefs.mode === 'cloud' ? 'cloud' : 'local',
+        apiUrl: cloudPrefs.apiUrl ?? defaultApiUrl(),
+        signedIn: Boolean(this.cloudToken),
+        account: cloudPrefs.account ?? null,
+        workspaces: [],
+        workspaceId: cloudPrefs.workspaceId ?? null,
+        pendingInvite: inviteCodeFromUrl(),
+        busy: false,
+        error: null,
+        syncedAt: null,
+      },
       storage: { usage: 0, quota: 0 },
       notices: [],
       programSize: sizeFor(initialProfileId),
@@ -285,14 +326,16 @@ export class Studio {
     const settings = loadJson<Settings>(SETTINGS_KEY, {});
     const savedProfile = settings.profileId && PROFILES[settings.profileId] ? settings.profileId : null;
     const profileId = savedProfile ?? chooseProfile({ cores: hardware.cores, memoryGb: hardware.memoryGb });
-    const workspace = loadJson<Workspace | null>(WORKSPACE_KEY, null);
-    const events = loadJson<EventConfig[]>(EVENTS_KEY, []);
-    this.setState({ hardware, profileId, workspace, events, programSize: sizeFor(profileId) });
+    const cloudMode = this.state.cloud.mode === 'cloud';
+    const localWorkspace = cloudMode ? null : loadJson<Workspace | null>(WORKSPACE_KEY, null);
+    const localEvents = cloudMode ? [] : loadJson<EventConfig[]>(EVENTS_KEY, []);
+    this.setState({ hardware, profileId, workspace: localWorkspace, events: localEvents, programSize: sizeFor(profileId) });
     await this.refreshDevices();
     await this.refreshRecordings();
     await this.refreshEpisodes();
     await this.refreshStorage();
     await this.loadBibleOnBoot();
+    if (cloudMode) await this.bootCloud();
     this.setState({ booted: true });
   }
 
@@ -1786,24 +1829,272 @@ export class Studio {
 
   // ---------------------------------------------------------------- workspace, team, events
 
-  private persistWorkspace(ws: Workspace | null, events = this.state.events): void {
+  private persistLocalWorkspace(ws: Workspace | null, events = this.state.events): void {
     if (ws) saveJson(WORKSPACE_KEY, ws);
     saveJson(EVENTS_KEY, events);
     this.setState({ workspace: ws, events });
   }
 
-  /** Local single-operator session acts as the Studio Owner. Backend enforcement is a separate layer. */
-  can(_perm: Permission): boolean {
+  private saveCloud(): void {
+    const c = this.state.cloud;
+    saveJson(CLOUD_KEY, {
+      mode: c.mode,
+      apiUrl: c.apiUrl,
+      token: this.cloudToken || undefined,
+      workspaceId: c.workspaceId ?? undefined,
+      account: c.account ?? undefined,
+    } satisfies SavedCloud);
+  }
+
+  private setCloud(patch: Partial<CloudState>): void {
+    this.setState((s) => ({ cloud: { ...s.cloud, ...patch } }));
+  }
+
+  private ensureApiUrl(): boolean {
+    if (this.state.cloud.apiUrl.trim()) return true;
+    this.setCloud({ error: 'Enter the cloud API address.' });
+    this.notify('Enter the cloud API address (for example https://your-worker.workers.dev).', 'warn');
+    return false;
+  }
+
+  private cloudApi(): CloudApi {
+    return new CloudApi(this.state.cloud.apiUrl, this.cloudToken || null);
+  }
+
+  /** Run one API call with busy and error state. Returns null when the call fails. */
+  private async runCloud<T>(work: () => Promise<T>): Promise<T | null> {
+    this.setCloud({ busy: true, error: null });
+    try {
+      const res = await work();
+      this.setCloud({ busy: false, error: null });
+      return res;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.setCloud({ busy: false, error: message });
+      this.notify(message, 'error');
+      if (err instanceof CloudApiError && err.status === 401) this.clearCloudSession();
+      return null;
+    }
+  }
+
+  private clearCloudSession(): void {
+    this.cloudToken = '';
+    this.setState((s) => ({
+      workspace: s.cloud.mode === 'cloud' ? null : s.workspace,
+      events: s.cloud.mode === 'cloud' ? [] : s.events,
+      cloud: { ...s.cloud, signedIn: false, account: null, workspaces: [], workspaceId: null, busy: false },
+    }));
+    this.saveCloud();
+  }
+
+  /** True when the current mode and roles allow the action. Cloud mode uses the roles from the server. */
+  can(perm: Permission): boolean {
+    if (this.state.cloud.mode !== 'cloud') return true;
+    const roles = this.state.workspace?.myRoles;
+    return roles ? canDo(roles, perm) : false;
+  }
+
+  setWorkspaceMode(mode: WorkspaceMode): void {
+    if (mode === this.state.cloud.mode) return;
+    if (mode === 'local') {
+      const ws = loadJson<Workspace | null>(WORKSPACE_KEY, null);
+      const events = loadJson<EventConfig[]>(EVENTS_KEY, []);
+      this.setState((s) => ({ workspace: ws, events, cloud: { ...s.cloud, mode: 'local', error: null } }));
+      this.saveCloud();
+      this.notify('Local mode: workspace, invitations and events stay in this browser.');
+      return;
+    }
+    this.setState((s) => ({ workspace: null, events: [], cloud: { ...s.cloud, mode: 'cloud', error: null } }));
+    this.saveCloud();
+    if (this.cloudToken) void this.cloudLoadSession();
+  }
+
+  setCloudApiUrl(url: string): void {
+    this.setCloud({ apiUrl: url.trim() });
+    this.saveCloud();
+  }
+
+  /** Remember an invitation code from an invite link until the user signs in. */
+  setPendingInvite(code: string | null): void {
+    this.setCloud({ pendingInvite: code && code.trim() ? code.trim().toUpperCase() : null });
+  }
+
+  private async bootCloud(): Promise<void> {
+    if (!this.cloudToken) return;
+    if (!this.ensureApiUrl()) return;
+    try {
+      const me = await this.cloudApi().me();
+      this.setCloud({ signedIn: true, account: me.account, workspaces: me.workspaces, error: null });
+      await this.cloudAfterSignIn();
+    } catch (err) {
+      if (isOfflineError(err)) {
+        // Offline fallback: keep using the local workspace on this computer.
+        const ws = loadJson<Workspace | null>(WORKSPACE_KEY, null);
+        const events = loadJson<EventConfig[]>(EVENTS_KEY, []);
+        this.setState((s) => ({ workspace: ws, events, cloud: { ...s.cloud, mode: 'local', busy: false, error: null } }));
+        this.saveCloud();
+        this.notify('The cloud API is not reachable. Studio switched to local mode. Your cloud sign-in is kept for later.', 'warn');
+      } else if (err instanceof CloudApiError && err.status === 401) {
+        this.clearCloudSession();
+        this.notify('Your cloud session ended. Sign in again in Team & Events.', 'warn');
+      } else {
+        const message = err instanceof Error ? err.message : String(err);
+        this.setCloud({ error: message });
+        this.notify(message, 'error');
+      }
+    }
+  }
+
+  private async cloudLoadSession(): Promise<void> {
+    if (!this.ensureApiUrl()) return;
+    const me = await this.runCloud(() => this.cloudApi().me());
+    if (!me) return;
+    this.setCloud({ signedIn: true, account: me.account, workspaces: me.workspaces });
+    await this.cloudAfterSignIn();
+  }
+
+  /** After sign-in: accept a pending invitation, then load the best workspace. */
+  private async cloudAfterSignIn(): Promise<void> {
+    const pending = this.state.cloud.pendingInvite;
+    if (pending && this.cloudToken) {
+      const res = await this.runCloud(() => this.cloudApi().acceptInvitation(pending));
+      if (res) {
+        this.setCloud({ pendingInvite: null, workspaceId: res.workspaceId });
+        this.notify(`Invitation accepted. You joined as ${res.roles.join(', ')}.`);
+      }
+    }
+    await this.cloudReloadWorkspaces();
+  }
+
+  /** Reload the workspace list, then load the chosen workspace from the server. */
+  private async cloudReloadWorkspaces(preferId?: string): Promise<void> {
+    const me = await this.runCloud(() => this.cloudApi().me());
+    if (!me) return;
+    this.setCloud({ account: me.account, workspaces: me.workspaces });
+    const wanted = preferId ?? this.state.cloud.workspaceId ?? undefined;
+    const pick = me.workspaces.find((w) => w.id === wanted) ?? me.workspaces[0] ?? null;
+    if (!pick) {
+      this.setState((s) => ({ workspace: null, events: [], cloud: { ...s.cloud, workspaceId: null } }));
+      this.saveCloud();
+      return;
+    }
+    await this.cloudSelectWorkspace(pick.id);
+  }
+
+  async cloudSignIn(email: string, password: string): Promise<void> {
+    if (!this.ensureApiUrl()) return;
+    const res = await this.runCloud(() => new CloudApi(this.state.cloud.apiUrl).login(email, password));
+    if (!res) return;
+    this.cloudToken = res.token;
+    this.setState((s) => ({ cloud: { ...s.cloud, mode: 'cloud', signedIn: true, account: res.account, error: null } }));
+    this.saveCloud();
+    this.notify(`Signed in as ${res.account.email}.`);
+    await this.cloudAfterSignIn();
+  }
+
+  async cloudRegister(name: string, email: string, password: string): Promise<void> {
+    if (!this.ensureApiUrl()) return;
+    const res = await this.runCloud(() => new CloudApi(this.state.cloud.apiUrl).register(name, email, password));
+    if (!res) return;
+    this.cloudToken = res.token;
+    this.setState((s) => ({ cloud: { ...s.cloud, mode: 'cloud', signedIn: true, account: res.account, error: null } }));
+    this.saveCloud();
+    this.notify(`Account created for ${res.account.email}.`);
+    await this.cloudAfterSignIn();
+  }
+
+  async cloudSignOut(): Promise<void> {
+    if (this.cloudToken) {
+      try {
+        await this.cloudApi().logout();
+      } catch {
+        /* the local session is cleared even when the server cannot be reached */
+      }
+    }
+    this.clearCloudSession();
+    this.saveCloud();
+    this.notify('Signed out. Cloud workspace data is no longer shown.');
+  }
+
+  async cloudSelectWorkspace(id: string): Promise<void> {
+    if (!this.ensureApiUrl()) return;
+    const payload = await this.runCloud(() => this.cloudApi().getWorkspace(id));
+    if (!payload) return;
+    const mapped = mapCloudWorkspace(payload);
+    this.setState((s) => ({
+      workspace: mapped.workspace,
+      events: mapped.events,
+      cloud: { ...s.cloud, workspaceId: id, signedIn: true, error: null, syncedAt: Date.now() },
+    }));
+    this.saveCloud();
+  }
+
+  async cloudRefresh(): Promise<void> {
+    if (!this.state.cloud.signedIn) return;
+    if (!this.ensureApiUrl()) return;
+    await this.cloudReloadWorkspaces(this.state.cloud.workspaceId ?? undefined);
+    if (!this.state.cloud.error) this.notify('Workspace synced from the server.');
+  }
+
+  async cloudCreateWorkspace(name: string): Promise<void> {
+    const clean = name.trim();
+    if (!clean) {
+      this.notify('Enter a studio name.', 'warn');
+      return;
+    }
+    if (!this.ensureApiUrl()) return;
+    const res = await this.runCloud(() => this.cloudApi().createWorkspace(clean));
+    if (!res) return;
+    this.notify(`Workspace "${res.workspace.name}" created on the server. You are the Studio Owner.`);
+    await this.cloudReloadWorkspaces(res.workspace.id);
+  }
+
+  async cloudAcceptInvite(code: string): Promise<boolean> {
+    const clean = code.trim().toUpperCase();
+    if (!clean) return false;
+    if (!this.ensureApiUrl()) return false;
+    if (!this.state.cloud.signedIn || !this.cloudToken) {
+      this.setCloud({ pendingInvite: clean });
+      this.notify('Sign in or create an account with the invited email address to accept this invitation.', 'info');
+      return false;
+    }
+    const res = await this.runCloud(() => this.cloudApi().acceptInvitation(clean));
+    if (!res) return false;
+    this.setCloud({ pendingInvite: null, workspaceId: res.workspaceId });
+    this.saveCloud();
+    this.notify(`Invitation accepted. You joined as ${res.roles.join(', ')}.`);
+    await this.cloudReloadWorkspaces(res.workspaceId);
     return true;
   }
 
-  createWorkspaceNow(name: string, ownerName: string, ownerEmail: string): void {
+  /** Reload the selected cloud workspace. The optional patch keeps data that the list endpoint hides (the plain invite code). */
+  private async syncCloudWorkspace(patch?: (ws: Workspace) => Workspace): Promise<void> {
+    const c = this.state.cloud;
+    if (c.mode !== 'cloud' || !c.workspaceId || !this.cloudToken) return;
+    const payload = await this.runCloud(() => this.cloudApi().getWorkspace(c.workspaceId!));
+    if (!payload) return;
+    const mapped = mapCloudWorkspace(payload);
+    const ws = patch ? patch(mapped.workspace) : mapped.workspace;
+    this.setState((s) => ({
+      workspace: ws,
+      events: mapped.events,
+      cloud: { ...s.cloud, syncedAt: Date.now(), signedIn: true, error: null },
+    }));
+    this.saveCloud();
+  }
+
+  createWorkspaceNow(name: string, ownerName: string, ownerEmail: string): Promise<void> | void {
+    if (this.state.cloud.mode === 'cloud') return this.cloudCreateWorkspace(name);
+    if (this.state.workspace) {
+      this.notify('A local workspace already exists.', 'warn');
+      return;
+    }
     const ws = createWorkspace(name, ownerName, ownerEmail);
-    this.persistWorkspace(ws);
+    this.persistLocalWorkspace(ws);
     this.notify(`Workspace "${ws.name}" created. You are the Studio Owner.`);
   }
 
-  inviteMember(email: string, roles: Role[]): Invitation | null {
+  inviteMember(email: string, roles: Role[]): Promise<Invitation | null> | Invitation | null {
     const ws = this.state.workspace;
     if (!ws) return null;
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
@@ -1814,20 +2105,64 @@ export class Studio {
       this.notify('This person is already a member.', 'warn');
       return null;
     }
+    if (this.state.cloud.mode === 'cloud') {
+      if (!this.can('manage-team')) {
+        this.notify('Your role does not allow invitations.', 'warn');
+        return null;
+      }
+      return this.inviteMemberCloud(ws, email, roles);
+    }
     const inv = createInvitation(email, roles);
-    this.persistWorkspace({ ...ws, invitations: [...ws.invitations, inv] });
+    this.persistLocalWorkspace({ ...ws, invitations: [...ws.invitations, inv] });
     this.notify(`Invitation created for ${inv.email}. It expires in 24 hours.`);
     return inv;
   }
 
-  revokeInvitation(id: string): void {
+  private async inviteMemberCloud(ws: Workspace, email: string, roles: Role[]): Promise<Invitation | null> {
+    if (!this.ensureApiUrl()) return null;
+    const res = await this.runCloud(() => this.cloudApi().createInvitation(ws.id, email.trim(), roles));
+    if (!res) return null;
+    const inv: Invitation = {
+      id: res.invitation.id,
+      email: res.invitation.email,
+      roles: res.invitation.roles,
+      code: res.invitation.code,
+      createdAt: new Date().toISOString(),
+      expiresAt: res.invitation.expiresAt,
+      status: 'pending',
+    };
+    await this.syncCloudWorkspace((w) => ({
+      ...w,
+      invitations: w.invitations.some((i) => i.id === inv.id)
+        ? w.invitations.map((i) => (i.id === inv.id ? { ...i, code: inv.code } : i))
+        : [...w.invitations, inv],
+    }));
+    this.notify(`Invitation created for ${inv.email}. The code is shown once.`);
+    return inv;
+  }
+
+  revokeInvitation(id: string): Promise<void> | void {
     const ws = this.state.workspace;
     if (!ws) return;
-    this.persistWorkspace({ ...ws, invitations: ws.invitations.map((i) => (i.id === id ? { ...i, status: 'revoked' as const } : i)) });
+    if (this.state.cloud.mode === 'cloud') {
+      if (!this.can('manage-team')) {
+        this.notify('Your role does not allow this action.', 'warn');
+        return;
+      }
+      return this.revokeInvitationCloud(ws, id);
+    }
+    this.persistLocalWorkspace({ ...ws, invitations: ws.invitations.map((i) => (i.id === id ? { ...i, status: 'revoked' as const } : i)) });
     this.notify('Invitation revoked.');
   }
 
-  /** Local acceptance of an invitation (no backend in this build). The role rules are the same as the backend. */
+  private async revokeInvitationCloud(ws: Workspace, id: string): Promise<void> {
+    if (!this.ensureApiUrl()) return;
+    const res = await this.runCloud(() => this.cloudApi().revokeInvitation(ws.id, id));
+    if (!res) return;
+    await this.syncCloudWorkspace();
+    this.notify('Invitation revoked.');
+  }
+
   acceptInvitationLocal(id: string, name: string): void {
     const ws = this.state.workspace;
     if (!ws) return;
@@ -1836,61 +2171,206 @@ export class Studio {
       this.notify(res.error, 'warn');
       return;
     }
-    this.persistWorkspace(res.workspace);
+    this.persistLocalWorkspace(res.workspace);
+    const inv = ws.invitations.find((i) => i.id === id);
+    if (inv && this.state.cloud.pendingInvite === inv.code.toUpperCase()) this.setCloud({ pendingInvite: null });
     this.notify(`${res.member?.name} joined as ${res.member?.roles.join(', ')}.`);
   }
 
-  removeMemberById(id: string): void {
+  /** Accept an invitation by its code. Cloud mode calls the server; local mode uses this browser's roster. */
+  async acceptInvitationCode(code: string, name: string): Promise<void> {
+    const clean = code.trim().toUpperCase();
+    if (!clean) {
+      this.notify('Enter the invitation code.', 'warn');
+      return;
+    }
+    if (this.state.cloud.mode === 'cloud') {
+      await this.cloudAcceptInvite(clean);
+      return;
+    }
+    const ws = this.state.workspace;
+    if (!ws) {
+      this.notify('Create or open a local workspace before accepting an invitation.', 'warn');
+      return;
+    }
+    const inv = findInvitationByCode(ws, clean);
+    if (!inv) {
+      this.notify('No open invitation in this local workspace has that code.', 'warn');
+      return;
+    }
+    this.acceptInvitationLocal(inv.id, name);
+  }
+
+  removeMemberById(id: string): Promise<void> | void {
     const ws = this.state.workspace;
     if (!ws) return;
+    if (this.state.cloud.mode === 'cloud') {
+      if (!this.can('manage-team')) {
+        this.notify('Your role does not allow removing members.', 'warn');
+        return;
+      }
+      return this.removeMemberCloud(ws, id);
+    }
     const res = removeMember(ws, id);
     if (res.error) {
       this.notify(res.error, 'warn');
       return;
     }
-    this.persistWorkspace(res.workspace);
+    this.persistLocalWorkspace(res.workspace);
     this.notify('Member removed and their registered devices revoked.');
   }
 
-  setMemberRoles(id: string, roles: Role[]): void {
+  private async removeMemberCloud(ws: Workspace, id: string): Promise<void> {
+    if (!this.ensureApiUrl()) return;
+    const res = await this.runCloud(() => this.cloudApi().removeMember(ws.id, id));
+    if (!res) return;
+    await this.syncCloudWorkspace();
+    this.notify('Member removed and their registered devices revoked.');
+  }
+
+  setMemberRoles(id: string, roles: Role[]): Promise<void> | void {
     const ws = this.state.workspace;
     if (!ws) return;
+    if (this.state.cloud.mode === 'cloud') {
+      if (!this.can('manage-team')) {
+        this.notify('Your role does not allow changing roles.', 'warn');
+        return;
+      }
+      return this.setMemberRolesCloud(ws, id, roles);
+    }
     const res = changeMemberRoles(ws, id, roles);
     if (res.error) {
       this.notify(res.error, 'warn');
       return;
     }
-    this.persistWorkspace(res.workspace);
+    this.persistLocalWorkspace(res.workspace);
   }
 
-  registerDeviceNow(name: string, kind: RegisteredDevice['kind']): void {
+  private async setMemberRolesCloud(ws: Workspace, id: string, roles: Role[]): Promise<void> {
+    if (!this.ensureApiUrl()) return;
+    const res = await this.runCloud(() => this.cloudApi().changeRoles(ws.id, id, roles));
+    if (!res) return;
+    await this.syncCloudWorkspace();
+    this.notify('Member roles updated.');
+  }
+
+  registerDeviceNow(name: string, kind: RegisteredDevice['kind']): Promise<void> | void {
     const ws = this.state.workspace;
     if (!ws) return;
+    if (this.state.cloud.mode === 'cloud') {
+      if (!this.can('manage-team') && !this.can('contribute-camera')) {
+        this.notify('Your role does not allow registering devices.', 'warn');
+        return;
+      }
+      return this.registerDeviceCloud(ws, name, kind);
+    }
     const res = registerDevice(ws, name, kind, ws.ownerId);
-    this.persistWorkspace(res.workspace);
+    this.persistLocalWorkspace(res.workspace);
     this.notify(`Device "${res.device.name}" registered. It stays registered between sign-outs until it is revoked.`);
   }
 
-  revokeDeviceById(id: string): void {
+  private async registerDeviceCloud(ws: Workspace, name: string, kind: RegisteredDevice['kind']): Promise<void> {
+    if (!this.ensureApiUrl()) return;
+    const res = await this.runCloud(() => this.cloudApi().registerDevice(ws.id, name.trim(), kind));
+    if (!res) return;
+    await this.syncCloudWorkspace();
+    this.notify(`Device "${res.device.name}" registered on the server.`);
+  }
+
+  revokeDeviceById(id: string): Promise<void> | void {
     const ws = this.state.workspace;
     if (!ws) return;
-    this.persistWorkspace(revokeDevice(ws, id));
+    if (this.state.cloud.mode === 'cloud') {
+      if (!this.can('manage-team')) {
+        this.notify('Your role does not allow revoking devices.', 'warn');
+        return;
+      }
+      return this.revokeDeviceCloud(ws, id);
+    }
+    this.persistLocalWorkspace(revokeDevice(ws, id));
     this.notify('Device revoked. It will not reconnect to this workspace.');
   }
 
-  addEvent(partial: Partial<EventConfig> & { name: string; date: string; time: string }): EventConfig {
+  private async revokeDeviceCloud(ws: Workspace, id: string): Promise<void> {
+    if (!this.ensureApiUrl()) return;
+    const res = await this.runCloud(() => this.cloudApi().revokeDevice(ws.id, id));
+    if (!res) return;
+    await this.syncCloudWorkspace();
+    this.notify('Device revoked on the server.');
+  }
+
+  addEvent(partial: Partial<EventConfig> & { name: string; date: string; time: string }): Promise<EventConfig | null> | EventConfig {
+    if (this.state.cloud.mode === 'cloud') {
+      const ws = this.state.workspace;
+      if (!ws) return Promise.resolve(null);
+      if (!this.can('manage-events')) {
+        this.notify('Your role does not allow scheduling events.', 'warn');
+        return Promise.resolve(null);
+      }
+      return this.addEventCloud(ws, partial);
+    }
     const ev = createEvent({ ...partial, studio: this.state.workspace?.name ?? '' });
-    this.persistWorkspace(this.state.workspace, [...this.state.events, ev]);
+    this.persistLocalWorkspace(this.state.workspace, [...this.state.events, ev]);
     this.notify(`Event "${ev.name}" scheduled.`);
     return ev;
   }
 
-  updateEvent(id: string, patch: Partial<EventConfig>): void {
-    this.persistWorkspace(this.state.workspace, this.state.events.map((e) => (e.id === id ? { ...e, ...patch } : e)));
+  private async addEventCloud(ws: Workspace, partial: Partial<EventConfig> & { name: string; date: string; time: string }): Promise<EventConfig | null> {
+    if (!this.ensureApiUrl()) return null;
+    const ev = createEvent({ ...partial, studio: ws.name });
+    const res = await this.runCloud(() => this.cloudApi().putEvent(ws.id, 'new', ev));
+    if (!res) return null;
+    const saved: EventConfig = { ...ev, ...res.event, id: res.event.id ?? ev.id };
+    await this.syncCloudWorkspace();
+    this.setState((s) => ({ events: s.events.some((e) => e.id === saved.id) ? s.events : [...s.events, saved] }));
+    this.notify(`Event "${ev.name}" saved to the workspace.`);
+    return saved;
   }
 
-  deleteEvent(id: string): void {
-    this.persistWorkspace(this.state.workspace, this.state.events.filter((e) => e.id !== id));
+  updateEvent(id: string, patch: Partial<EventConfig>): Promise<void> | void {
+    if (this.state.cloud.mode === 'cloud') {
+      const ws = this.state.workspace;
+      if (!ws) return;
+      if (!this.can('manage-events')) {
+        this.notify('Your role does not allow changing events.', 'warn');
+        return;
+      }
+      return this.updateEventCloud(ws, id, patch);
+    }
+    this.persistLocalWorkspace(this.state.workspace, this.state.events.map((e) => (e.id === id ? { ...e, ...patch } : e)));
+  }
+
+  private async updateEventCloud(ws: Workspace, id: string, patch: Partial<EventConfig>): Promise<void> {
+    const current = this.state.events.find((e) => e.id === id);
+    if (!current) return;
+    if (!this.ensureApiUrl()) return;
+    const next: EventConfig = { ...current, ...patch, id };
+    const res = await this.runCloud(() => this.cloudApi().putEvent(ws.id, id, next));
+    if (!res) return;
+    await this.syncCloudWorkspace();
+    this.setState((s) => ({ events: s.events.map((e) => (e.id === id ? { ...e, ...patch } : e)) }));
+  }
+
+  deleteEvent(id: string): Promise<void> | void {
+    if (this.state.cloud.mode === 'cloud') {
+      const ws = this.state.workspace;
+      if (!ws) return;
+      if (!this.can('manage-events')) {
+        this.notify('Your role does not allow deleting events.', 'warn');
+        return;
+      }
+      return this.deleteEventCloud(ws, id);
+    }
+    this.persistLocalWorkspace(this.state.workspace, this.state.events.filter((e) => e.id !== id));
+  }
+
+  private async deleteEventCloud(ws: Workspace, id: string): Promise<void> {
+    if (!this.ensureApiUrl()) return;
+    const res = await this.runCloud(() => this.cloudApi().deleteEvent(ws.id, id));
+    if (!res) return;
+    await this.syncCloudWorkspace();
+    this.setState((s) => ({ events: s.events.filter((e) => e.id !== id) }));
+    this.notify('Event deleted.');
   }
 
   /** Apply an event's saved settings to the local session. Never starts cameras or microphones by itself. */
