@@ -13,7 +13,7 @@ import type { LiveScripture, ScriptureStyle, ScriptureTemplate } from '../video/
 import type { RecordingMeta } from '../recording/manager';
 import type { DestinationState } from '../streaming/state';
 import type { EpisodeMetaView, Marker } from '../podcast/podcast';
-import type { EventConfig, Workspace } from '../workspace/logic';
+import type { EventConfig, Role, Workspace } from '../workspace/logic';
 import type { TranslationEntry } from '../bible/library';
 import type { CaptionSourceId } from '../captions/speech';
 
@@ -130,6 +130,25 @@ export interface ScriptureState {
   licenseNote: string | null;
 }
 
+export type WorkspaceMode = 'local' | 'cloud';
+
+export interface CloudState {
+  /** local = offline workspace on this computer. cloud = signed-in workspace from the API. */
+  mode: WorkspaceMode;
+  apiUrl: string;
+  signedIn: boolean;
+  account: { id: string; email: string; name: string } | null;
+  /** Workspaces the signed-in account belongs to, as reported by the server. */
+  workspaces: { id: string; name: string; isOwner: boolean; roles: Role[] }[];
+  workspaceId: string | null;
+  /** Invitation code from an invite link (?invite=CODE) waiting to be accepted. */
+  pendingInvite: string | null;
+  busy: boolean;
+  /** Last error from the API. Null when the last request worked. */
+  error: string | null;
+  syncedAt: number | null;
+}
+
 export interface StudioState {
   booted: boolean;
   profileId: ProfileId;
@@ -152,6 +171,7 @@ export interface StudioState {
   bible: ScriptureState;
   workspace: Workspace | null;
   events: EventConfig[];
+  cloud: CloudState;
   storage: { usage: number; quota: number };
   notices: Notice[];
   programSize: { width: number; height: number; fps: number };

@@ -4,7 +4,7 @@ An AI-powered live production studio for churches, event teams, broadcasters, po
 One workspace combines an audio engine, an AI Audio Engineer, OBS-style video scenes, live captions,
 a Bible scripture library, local recording, a multi-destination streaming manager and podcast production.
 
-> **Status: working browser-based studio + backend API source. Not a finished native desktop or mobile product.**
+> **Status: working browser-based studio, with local and cloud workspace modes. Not a finished native desktop or mobile product.**
 > Read [Status and limits](#status-and-limits) before an event. Everything listed there is deliberate and
 > labelled in the user interface.
 
@@ -16,7 +16,7 @@ a Bible scripture library, local recording, a multi-destination streaming manage
 ```bash
 npm install
 npm run dev          # http://localhost:3000  (also works on the chat preview URL)
-npm test             # studio + packages: 88 tests, API: 8 tests (96 total)
+npm test             # studio + packages: 95 tests, API: 8 tests (103 total)
 npm run build        # typecheck + production bundle of the studio
 npm run typecheck    # packages + studio + API
 npm run api:dry-run  # bundle-check the Cloudflare Worker
@@ -51,9 +51,9 @@ dev server. It does not mean physical hardware was tested.
 | Podcast | Independent bus gain + recorder, markers (6 presets + custom), episode list, title/notes/artwork, trim, enhance chain, loudness normalisation (BS.1770-style LUFS), WAV export, metadata/chapters publish package, download original | Browser run: recorded episode with marker, rendered 4.7 s WAV to −16.0 LUFS, downloads enabled |
 | Live captions (new) | Yoruba and Nigerian Pidgin only; verbatim and translate modes; browser speech engine, HTTP endpoint (local or remote) and a clearly labelled simulated transcript; interim captions that update and close after a 1.5 s pause; timestamps; manual correction; confidence and status labels; style controls (font, lines, colour, background, position, alignment, speaker); overlay on preview and program canvases (so it is recorded and streamed with video); SRT and WebVTT export; persists the last 200 captions | 13 unit tests for the queue, timing, splitting and export; browser run with the simulated source: Yoruba and Pidgin captions appeared, program canvas drew the caption, manual correction was saved and exported in a valid WebVTT file, translate mode marked captions NOT TRANSLATED. **Not tested with real Yoruba or Pidgin speech.** Browser speech engine and HTTP adapter were not tested with a live provider |
 | Bible Scripture Library (new) | Bundled offline public-domain translations (World English Bible, King James Version; 66 books each, 31,098 / 31,102 verses); 4 optional online public-domain translations (ASV, BBE, BSB, Darby) loaded one chapter at a time from bible-api.com; reference parser (`John 3:16`, `Ps 23:1`, `1 John 2:3-5`, `I Corinthians 13:4`, `Isaiah 53:5`, `John 3`, `John`); keyword search in loaded translations; full chapter view and verse checkboxes; translation comparison; favourites; recent searches; event verse list; lower-third and full-screen overlays with heading, verse numbers, translation label, colours, font size, alignment and fade in/out; preview → take live → fade out workflow; JSON import of authorised datasets stored in IndexedDB for offline use | 16 unit tests for parsing, validation, passages, alignment and search; browser run: loaded WEB/KJV, compared translations, searched “Psalms 23” and keyword “shepherd”, selected a verse, saved favourites and event list, previewed and took the verse live (program canvas accent pixels 0 → 10 606, then 0 after fade-out), imported a Yoruba test fixture, confirmed it persisted after reload, removed it and fell back to WEB |
-| Workspace / team / events | First creator is Studio Owner; 7 roles with a permission table; invitations with expiring codes and secure links; accept/revoke; member role changes/removal (owner protected, devices revoked); device register/revoke; event scheduling with scenes/AI/recording/podcast, caption language/mode and saved scripture references, phase and "Load settings" | 20 logic unit tests; UI is present; local mode only (see below) |
+| Workspace / team / events | Two modes in the Team & Events tab: **Local** (offline, this browser) and **Cloud** (sign-in, workspace sync). First creator is Studio Owner; 7 roles with a permission table; invitations with expiring codes and secure links; accept by code or invite link (`?invite=CODE`); revoke; member role changes/removal (owner protected, devices revoked); device register/revoke; event scheduling with scenes/AI/recording/podcast, caption language/mode and saved scripture references, phase and "Load settings". In cloud mode every change goes to the API and the server enforces the role rules; the UI also follows the roles returned by the server | 20 logic unit tests + 7 cloud client and mapping tests; browser run against a **mock** API (sign-in, workspace sync, role gating, invitations) — see limits |
 | Performance profiles | Lite / Standard / Studio Pro chosen from cores + memory, user override, persist to localStorage; controls canvas size/fps, AI interval, channel and camera limits | Unit-tested |
-| Backend API (source) | Cloudflare Worker + D1 schema: register/login (PBKDF2), hashed session tokens, workspaces, invitations (hashed codes, expiry, email match), member roles, device registration/revocation, events, audit log; CORS | 8 unit tests for the pure rules; `wrangler deploy --dry-run` bundles cleanly; **not deployed, not wired to the studio UI, not tested against a live D1 database** |
+| Backend API | Cloudflare Worker + D1 schema: register/login (PBKDF2), hashed session tokens, workspaces, invitations (hashed codes, expiry, email match), member roles, device registration/revocation, events, audit log; CORS; now connected to the studio cloud mode | 8 unit tests for the pure rules; `wrangler deploy --dry-run` bundles cleanly; **not deployed; not tested against a live D1 database** |
 
 ### Simulations and honest limits
 
@@ -85,8 +85,11 @@ dev server. It does not mean physical hardware was tested.
 - **Browser-only persistence**: recordings, episodes and imported Bible datasets live in this browser profile
   (IndexedDB); settings, captions (last 200), favourites and event lists live in localStorage. A closed tab cancels an
   active recording; no partial-file recovery exists. HTTP caption bearer tokens are held in memory only.
-- **Workspace is local.** Accounts, server-enforced permissions, invitation acceptance on other devices, email delivery and
-  QR codes need the API deployed and connected. The roles and invitation rules are identical in both code bases.
+- **Workspace modes.** Local mode stays in this browser and works offline. Cloud mode needs a deployed API: enter its address
+  in Team & Events → Workspace mode → Cloud mode. Without a reachable API the studio falls back to local mode. Not tested:
+  a real deployment, a live D1 database, two accounts on different devices, email delivery of invitation links, QR codes,
+  and event reminders. The browser check used a mock API. The cloud session token is kept in this browser's localStorage
+  for the configured API address and removed on sign-out (unlike the caption HTTP token, which is memory-only).
 - **Events never start microphones, cameras, captions listening or streaming.** "Load settings" only sets AI mode,
   caption language/mode, preview scene and input. Reminders and automatic device reconnection are not implemented.
 - **Mobile app (React Native, Android/iOS, wireless phone cameras, remote control) is not built.** No mobile source exists yet.
@@ -172,7 +175,7 @@ Nigerian language means adding one entry (locale/provider code and note); the qu
   recordings and streams) → change translation or verses → **Remove from program** (fades out).
   Favourites, recent searches and the event verse list help at the service.
 
-## Cloudflare API (optional, not wired to the UI yet)
+## Cloud workspace mode (Cloudflare API)
 
 ```bash
 cd apps/api
@@ -181,9 +184,27 @@ npx wrangler d1 execute lumacast --remote --file=migrations/0001_init.sql
 npx wrangler deploy --yes                            # needs your Cloudflare login (wrangler login) or CLOUDFLARE_API_TOKEN
 ```
 
-Set `ALLOWED_ORIGINS` in `wrangler.toml` to the studio origin before production use. Endpoints live under `/api/*`
-(see `apps/api/src/index.ts`). Secrets: none are stored in the repository. Passwords are PBKDF2-SHA256 (100k iterations,
-random salt); session tokens and invitation codes are stored only as SHA-256 hashes.
+Set `ALLOWED_ORIGINS` in `wrangler.toml` to the studio origin before production use (it is `*` for local development).
+Then open **Team & Events → Workspace mode → Cloud mode**, enter the Worker URL (for example
+`https://lumacast-api.your-name.workers.dev`) and sign in or create an account. You can also set the default address at
+build time with `VITE_LUMACAST_API_URL`. The server stores accounts, workspaces, members, roles, invitations, devices,
+events and an audit log. Endpoints live under `/api/*` (see `apps/api/src/index.ts`). Secrets: none are stored in the
+repository. Passwords are PBKDF2-SHA256 (100k iterations, random salt); session tokens and invitation codes are stored
+only as SHA-256 hashes. The studio maps each API action to one route:
+
+| Studio action | API route | Server permission |
+| --- | --- | --- |
+| Sign in / register / sign out | `POST /api/auth/login`, `/register`, `/logout` | any account |
+| Create workspace | `POST /api/workspaces` | signed in |
+| Load workspace and lists | `GET /api/workspaces/:id` | member |
+| Create / revoke invitation | `POST` / `DELETE /api/workspaces/:id/invitations[/:inv]` | `manage-team` |
+| Accept invitation | `POST /api/invitations/accept` | account email must match |
+| Change roles / remove member | `PATCH` / `DELETE /api/workspaces/:id/members/:member` | `manage-team` |
+| Register / revoke device | `POST` / `DELETE /api/workspaces/:id/devices[/:dev]` | `manage-team` or `contribute-camera` |
+| Save / delete event | `PUT /api/workspaces/:id/events/:id`, `DELETE …` | `manage-events` |
+
+The studio checks the same roles before it shows a button, but the server checks them again for every request.
+A server error (for example 403) is shown as a notice.
 
 ## Hardware permissions (for the native wrappers that still need to be built)
 
@@ -210,8 +231,8 @@ random salt); session tokens and invitation codes are stored only as SHA-256 has
 3. **Mobile app (React Native)** — Remote Controller mode (WebSocket control) and Wireless Camera mode (WebRTC, visible
    stop-sharing control, wake lock, battery/thermal/network monitoring, reconnect). Needs the API plus a signalling
    endpoint (Durable Object or WebSocket relay) and pairing codes.
-4. **Connect the studio to the API** — auth screens, workspace sync, server-enforced roles, QR codes for invitation links,
-   event reminders; keep local mode as the offline fallback.
+4. **Workspace extras** — deploy the API and test it against live D1; add QR codes for invitation links, email delivery
+   of invitations, event reminders and a real-time push channel so several signed-in devices see changes without "Sync now".
 5. **AI upgrades** — optional local models (RNNoise/DeepFilterNet via ONNX Runtime Web or native), a bundled local ASR
    adapter for captions, and offline source separation (Demucs) for the podcast pipeline. Check model-weight licences
    before redistribution. Test Yoruba and Pidgin recognition with real speech.
@@ -223,4 +244,4 @@ random salt); session tokens and invitation codes are stored only as SHA-256 has
 - The original request was cut off at Phase 4, so phases 5+ were inferred from Parts 1–15.
 - "Browser build first" was chosen because Tauri/Rust cannot be compiled or verified in this environment; the browser
   engine is real and forms the reference behaviour for the native port.
-- The local workspace acts as a single Studio Owner session until the API is connected.
+- Local mode acts as a single Studio Owner session with no account. Cloud mode needs a deployed API; without one, use local mode.

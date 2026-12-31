@@ -343,6 +343,11 @@ async function handlePutEvent(req: Request, env: Env, wid: string, eventId: stri
   if (!guard.ok) return guard.response;
   const body = await readJson<Record<string, unknown>>(req);
   if (!body || typeof body.name !== 'string' || !body.name.trim()) return fail(req, env, 'The event needs a name.');
+  if (eventId !== 'new') {
+    // Never let an event id from another workspace be overwritten through this route.
+    const existing = await env.DB.prepare('SELECT workspace_id FROM events WHERE id = ?').bind(eventId).first<{ workspace_id: string }>();
+    if (existing && existing.workspace_id !== wid) return fail(req, env, 'Event not found.', 404);
+  }
   const id = eventId === 'new' ? newId('evt') : eventId;
   const data = JSON.stringify({ ...body, id, updatedBy: guard.ctx.account.id });
   await env.DB.prepare(

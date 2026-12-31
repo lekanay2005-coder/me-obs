@@ -70,8 +70,10 @@ export interface Invitation {
   id: string;
   email: string;
   roles: Role[];
-  /** Expiring invitation code (included in the secure link and the QR code). */
+  /** Expiring invitation code (included in the secure link and the QR code). Empty for cloud invitations after creation. */
   code: string;
+  /** Last four characters of the code, shown in cloud invitation lists. */
+  codeHint?: string;
   expiresAt: string;
   createdAt: string;
   status: 'pending' | 'accepted' | 'revoked';
@@ -96,6 +98,8 @@ export interface Workspace {
   members: Member[];
   invitations: Invitation[];
   devices: RegisteredDevice[];
+  /** Roles of the signed-in account in cloud mode. The server returns them and enforces permissions. */
+  myRoles?: Role[];
 }
 
 export interface RecordingPlan {
@@ -188,6 +192,13 @@ export function isInvitationExpired(inv: Pick<Invitation, 'expiresAt'>, now = ne
 /** An invitation can be accepted only while it is pending and not expired. */
 export function isInvitationUsable(inv: Pick<Invitation, 'status' | 'expiresAt'>, now = new Date()): boolean {
   return inv.status === 'pending' && !isInvitationExpired(inv, now);
+}
+
+/** Find a pending local invitation by the code in an invite link. */
+export function findInvitationByCode(ws: Workspace, code: string, now = new Date()): Invitation | null {
+  const wanted = code.trim().toUpperCase();
+  if (!wanted) return null;
+  return ws.invitations.find((i) => i.code.toUpperCase() === wanted && isInvitationUsable(i, now)) ?? null;
 }
 
 export function inviteLink(code: string, origin: string): string {
