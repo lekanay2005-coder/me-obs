@@ -1,0 +1,16 @@
+{
+  "name": "@lumacast/bible",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Pure Bible scripture library logic: reference parsing, dataset validation, passages and search",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "typescript": "~5.9.3"
+  }
+}

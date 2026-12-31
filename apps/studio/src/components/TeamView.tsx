@@ -122,6 +122,8 @@ function EventForm() {
   const [time, setTime] = useState('09:30');
   const [scenes, setScenes] = useState<string[]>([]);
   const [aiMode, setAiMode] = useState<'off' | 'assistant' | 'auto'>('assistant');
+  const [captionLanguage, setCaptionLanguage] = useState<'yo' | 'pcm'>('yo');
+  const [captionMode, setCaptionMode] = useState<'verbatim' | 'translate'>('verbatim');
   const [podcast, setPodcast] = useState(true);
   const [rec, setRec] = useState({ audioMaster: true, audioRaw: true, channels: false, video: true });
   const [error, setError] = useState<string | null>(null);
@@ -142,6 +144,9 @@ function EventForm() {
       recording: rec,
       podcast,
       aiMode,
+      captionLanguage,
+      captionMode,
+      scriptureRefs: s.bible.eventList.map((v) => v.reference),
     });
     setError(null);
   };
@@ -184,6 +189,22 @@ function EventForm() {
             <option value="auto">Automatic Engineer</option>
           </select>
         </label>
+        <div className="grid-2">
+          <label className="field">
+            <span>Caption language</span>
+            <select value={captionLanguage} onChange={(e) => setCaptionLanguage(e.target.value as 'yo' | 'pcm')}>
+              <option value="yo">Yoruba</option>
+              <option value="pcm">Nigerian Pidgin</option>
+            </select>
+          </label>
+          <label className="field">
+            <span>Caption mode</span>
+            <select value={captionMode} onChange={(e) => setCaptionMode(e.target.value as 'verbatim' | 'translate')}>
+              <option value="verbatim">Verbatim transcript</option>
+              <option value="translate">Translate</option>
+            </select>
+          </label>
+        </div>
         <div className="field">
           <span>Recording</span>
           <div className="check-row">
@@ -359,7 +380,8 @@ export function TeamView() {
                     <div className="member-main">
                       <strong>{ev.name}</strong>
                       <span className="muted small">
-                        {ev.date} at {ev.time} · AI: {ev.aiMode} · {ev.podcast ? 'podcast on' : 'podcast off'} · recording: {Object.entries(ev.recording).filter(([, v]) => v).map(([k]) => k).join(', ') || 'none'}
+                        {ev.date} at {ev.time} · AI: {ev.aiMode} · captions: {ev.captionLanguage === 'pcm' ? 'Pidgin' : 'Yoruba'} ({ev.captionMode === 'translate' ? 'translate' : 'verbatim'}) · {ev.podcast ? 'podcast on' : 'podcast off'} · recording: {Object.entries(ev.recording).filter(([, v]) => v).map(([k]) => k).join(', ') || 'none'}
+                        {(ev.scriptureRefs?.length ?? 0) > 0 ? ` · verses: ${ev.scriptureRefs!.join(', ')}` : ''}
                       </span>
                       {sceneNames.length > 0 && <span className="muted small">Scenes: {sceneNames.join(', ')}</span>}
                       <div className="badge-row">

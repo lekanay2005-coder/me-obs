@@ -121,6 +121,11 @@ export interface EventConfig {
   recording: RecordingPlan;
   podcast: boolean;
   aiMode: 'off' | 'assistant' | 'auto';
+  /** Caption language and mode to prepare for the event. */
+  captionLanguage?: 'yo' | 'pcm';
+  captionMode?: 'verbatim' | 'translate';
+  /** Bible references saved for this event, for example "John 3:16". */
+  scriptureRefs?: string[];
   notes: string;
 }
 
@@ -283,6 +288,9 @@ export function createEvent(partial: Partial<EventConfig> & { name: string; date
     recording: { audioMaster: true, audioRaw: true, channels: false, video: true },
     podcast: true,
     aiMode: 'assistant',
+    captionLanguage: 'yo',
+    captionMode: 'verbatim',
+    scriptureRefs: [],
     notes: '',
     ...partial,
   };

@@ -2,8 +2,8 @@
 
 
 const DB_NAME = 'lumacast-studio';
-const DB_VERSION = 1;
-const STORES = ['recordings', 'episodes'] as const;
+const DB_VERSION = 2;
+const STORES = ['recordings', 'episodes', 'bibles'] as const;
 
 function openDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
@@ -31,7 +31,7 @@ function txDone(tx: IDBTransaction): Promise<void> {
   });
 }
 
-export async function idbPut(store: (typeof STORES)[number], value: { id: string }): Promise<void> {
+export async function idbPut<T extends { id: string }>(store: (typeof STORES)[number], value: T): Promise<void> {
   const db = await openDb();
   try {
     const tx = db.transaction(store, 'readwrite');
