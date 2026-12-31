@@ -1,7 +1,7 @@
 // Local API smoke test: runs the real Worker with `wrangler dev --local` against a
 // fresh local D1 database, then checks the main auth, me, workspace, invitation, role,
 // device, event and audit routes (register, login/logout, /api/me, save/update/delete,
-// role change, device register/revoke, invitation revoke, audit access) over HTTP.
+// role change, member removal, device register/revoke, invitation revoke, audit access) over HTTP.
 // No Cloudflare account or network access is needed.
 //
 // Run with: npm run api:smoke
@@ -410,6 +410,56 @@ async function main() {
       expect(save?.account_id === ownerId, 'audit account id mismatch', save);
       expect(typeof save?.detail === 'string' && save.detail.includes('Smoke Service'), 'audit detail missing', save);
       expect(logs.every((l) => typeof l.created_at === 'string'), 'audit timestamp missing', logs[0]);
+    });
+
+    await check('removing a missing member fails (404)', async () => {
+      const r = await api('DELETE', `/api/workspaces/${workspaceId}/members/acc_missing_${stamp}`, undefined, ownerToken);
+      expect(r.status === 404, `expected 404, got ${r.status}`, r.data);
+    });
+
+    await check('owner cannot be removed (403)', async () => {
+      const r = await api('DELETE', `/api/workspaces/${workspaceId}/members/${ownerId}`, undefined, ownerToken);
+      expect(r.status === 403, `expected 403, got ${r.status}`, r.data);
+      const view = await api('GET', `/api/workspaces/${workspaceId}`, undefined, ownerToken);
+      expect(view.data?.members?.some((m) => m.account_id === ownerId), 'owner was removed', view.data?.members);
+    });
+
+    await check('non-owner is blocked from removing a member (403)', async () => {
+      const r = await api('DELETE', `/api/workspaces/${workspaceId}/members/${monitorId}`, undefined, monitorToken);
+      expect(r.status === 403, `expected 403, got ${r.status}`, r.data);
+    });
+
+    await check('owner removes the monitor', async () => {
+      const r = await api('DELETE', `/api/workspaces/${workspaceId}/members/${monitorId}`, undefined, ownerToken);
+      expect(r.status === 200 && r.data?.ok === true, `expected 200 ok, got ${r.status}`, r.data);
+      const view = await api('GET', `/api/workspaces/${workspaceId}`, undefined, ownerToken);
+      expect(view.data?.members?.length === 1, `expected 1 member, got ${view.data?.members?.length}`, view.data?.members);
+      expect(!view.data.members.some((m) => m.account_id === monitorId), 'removed member still listed', view.data?.members);
+    });
+
+    await check('removed member loses workspace access (403)', async () => {
+      const r = await api('GET', `/api/workspaces/${workspaceId}`, undefined, monitorToken);
+      expect(r.status === 403, `expected 403, got ${r.status}`, r.data);
+      const save = await api('PUT', `/api/workspaces/${workspaceId}/events/new`, { name: 'After Removal' }, monitorToken);
+      expect(save.status === 403, `expected 403 on write, got ${save.status}`, save.data);
+    });
+
+    await check('removed member no longer sees the workspace in /api/me', async () => {
+      const r = await api('GET', '/api/me', undefined, monitorToken);
+      expect(r.status === 200, `expected 200, got ${r.status}`, r.data);
+      expect(Array.isArray(r.data?.workspaces) && r.data.workspaces.length === 0, 'removed member still lists workspace', r.data?.workspaces);
+    });
+
+    await check('removing the same member again fails (404)', async () => {
+      const r = await api('DELETE', `/api/workspaces/${workspaceId}/members/${monitorId}`, undefined, ownerToken);
+      expect(r.status === 404, `expected 404, got ${r.status}`, r.data);
+    });
+
+    await check('audit log records the member removal', async () => {
+      const r = await api('GET', `/api/workspaces/${workspaceId}/audit`, undefined, ownerToken);
+      expect(r.status === 200, `expected 200, got ${r.status}`, r.data);
+      const removal = r.data?.logs?.find((l) => l.action === 'member.remove');
+      expect(removal && removal.detail.includes(monitorId), 'member.remove not audited', r.data?.logs?.slice(0, 3));
     });
   } catch (error) {
     failures.push('setup');
