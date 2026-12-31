@@ -1,7 +1,8 @@
 // Local API smoke test: runs the real Worker with `wrangler dev --local` against a
-// fresh local D1 database, then checks the main auth, workspace, invitation, role,
-// device and event routes (save, update, delete, role change, device register/revoke,
-// invitation revoke) over HTTP. No Cloudflare account or network access is needed.
+// fresh local D1 database, then checks the main auth, me, workspace, invitation, role,
+// device, event and audit routes (register, login/logout, /api/me, save/update/delete,
+// role change, device register/revoke, invitation revoke, audit access) over HTTP.
+// No Cloudflare account or network access is needed.
 //
 // Run with: npm run api:smoke
 
@@ -321,6 +322,94 @@ async function main() {
       expect(reg.status === 201, `register expected 201, got ${reg.status}`, reg.data);
       const r = await api('POST', '/api/invitations/accept', { code: revokedInviteCode }, reg.data.token);
       expect(r.status === 410, `expected 410, got ${r.status}`, r.data);
+    });
+
+    await check('/api/me rejects a request without a token (401)', async () => {
+      const r = await api('GET', '/api/me');
+      expect(r.status === 401, `expected 401, got ${r.status}`, r.data);
+    });
+
+    await check('/api/me returns the owner account and workspace roles', async () => {
+      const r = await api('GET', '/api/me', undefined, ownerToken);
+      expect(r.status === 200, `expected 200, got ${r.status}`, r.data);
+      expect(r.data?.account?.id === ownerId, 'account id mismatch', r.data?.account);
+      expect(r.data?.account?.email === ownerEmail, 'account email mismatch', r.data?.account);
+      const ws = r.data?.workspaces?.find((w) => w.id === workspaceId);
+      expect(ws && ws.isOwner === true, 'owner workspace missing', r.data?.workspaces);
+      expect(ws?.roles?.includes('owner'), 'workspace roles missing owner', ws);
+    });
+
+    await check('/api/me returns the monitor account with changed role', async () => {
+      const r = await api('GET', '/api/me', undefined, monitorToken);
+      expect(r.status === 200, `expected 200, got ${r.status}`, r.data);
+      expect(r.data?.account?.id === monitorId, 'account id mismatch', r.data?.account);
+      const ws = r.data?.workspaces?.find((w) => w.id === workspaceId);
+      expect(ws && ws.isOwner === false, 'monitor workspace missing', r.data?.workspaces);
+      expect(ws?.roles?.includes('audio-engineer'), 'changed role missing', ws);
+    });
+
+    await check('login rejects a wrong password (401)', async () => {
+      const r = await api('POST', '/api/auth/login', { email: ownerEmail, password: 'wrong-password-123' });
+      expect(r.status === 401, `expected 401, got ${r.status}`, r.data);
+    });
+
+    await check('login rejects an unknown account (401)', async () => {
+      const r = await api('POST', '/api/auth/login', { email: `nobody-${stamp}@smoke.test`, password });
+      expect(r.status === 401, `expected 401, got ${r.status}`, r.data);
+    });
+
+    let loginToken = '';
+    await check('login returns a new session token', async () => {
+      const r = await api('POST', '/api/auth/login', { email: ownerEmail, password });
+      expect(r.status === 200, `expected 200, got ${r.status}`, r.data);
+      expect(typeof r.data?.token === 'string' && r.data.token.length > 10, 'missing token', r.data);
+      expect(r.data.token !== ownerToken, 'login must create a new session', r.data);
+      expect(r.data?.account?.id === ownerId, 'account id mismatch', r.data?.account);
+      loginToken = r.data.token;
+    });
+
+    await check('logout rejects a request without a token (401)', async () => {
+      const r = await api('POST', '/api/auth/logout');
+      expect(r.status === 401, `expected 401, got ${r.status}`, r.data);
+    });
+
+    await check('login token works and logout ends its session', async () => {
+      const me = await api('GET', '/api/me', undefined, loginToken);
+      expect(me.status === 200, `expected 200 before logout, got ${me.status}`, me.data);
+      const out = await api('POST', '/api/auth/logout', undefined, loginToken);
+      expect(out.status === 200 && out.data?.ok === true, `logout expected 200 ok, got ${out.status}`, out.data);
+      const after = await api('GET', '/api/me', undefined, loginToken);
+      expect(after.status === 401, `expected 401 after logout, got ${after.status}`, after.data);
+    });
+
+    await check('logout ends only its own session', async () => {
+      const r = await api('GET', '/api/me', undefined, ownerToken);
+      expect(r.status === 200, `expected 200 for other session, got ${r.status}`, r.data);
+    });
+
+    await check('audit log rejects a request without a token (401)', async () => {
+      const r = await api('GET', `/api/workspaces/${workspaceId}/audit`);
+      expect(r.status === 401, `expected 401, got ${r.status}`, r.data);
+    });
+
+    await check('non-owner is blocked from the audit log (403)', async () => {
+      const r = await api('GET', `/api/workspaces/${workspaceId}/audit`, undefined, monitorToken);
+      expect(r.status === 403, `expected 403, got ${r.status}`, r.data);
+    });
+
+    await check('owner reads the audit log with expected actions', async () => {
+      const r = await api('GET', `/api/workspaces/${workspaceId}/audit`, undefined, ownerToken);
+      expect(r.status === 200, `expected 200, got ${r.status}`, r.data);
+      const logs = r.data?.logs;
+      expect(Array.isArray(logs) && logs.length > 0, 'audit logs missing', r.data);
+      const actions = new Set(logs.map((l) => l.action));
+      for (const action of ['workspace.create', 'invitation.create', 'invitation.accept', 'event.save', 'event.delete', 'member.roles', 'device.register', 'device.revoke', 'invitation.revoke']) {
+        expect(actions.has(action), `audit action ${action} missing`, [...actions]);
+      }
+      const save = logs.find((l) => l.action === 'event.save');
+      expect(save?.account_id === ownerId, 'audit account id mismatch', save);
+      expect(typeof save?.detail === 'string' && save.detail.includes('Smoke Service'), 'audit detail missing', save);
+      expect(logs.every((l) => typeof l.created_at === 'string'), 'audit timestamp missing', logs[0]);
     });
   } catch (error) {
     failures.push('setup');
