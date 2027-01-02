@@ -39,12 +39,11 @@ jobs:
       - name: Install Android build packages
         shell: bash
         run: |
-          sdkmanager_help="$(sdkmanager --help 2>&1)"
-          if [[ "$sdkmanager_help" == *'Android CLI will be used instead'* ]]; then
-            sdkmanager 'platforms/android-37.0' 'build-tools/36.0.0'
-          else
-            sdkmanager 'platforms;android-37.0' 'build-tools;36.0.0'
-          fi
+          curl -fsSL https://dl.google.com/android/repository/commandlinetools-linux-17093898_latest.zip -o "$RUNNER_TEMP/android-tools.zip"
+          unzip -q "$RUNNER_TEMP/android-tools.zip" -d "$RUNNER_TEMP/android-tools"
+          sdkmanager="$RUNNER_TEMP/android-tools/cmdline-tools/bin/sdkmanager"
+          yes | "$sdkmanager" --sdk_root="$ANDROID_HOME" --licenses >/dev/null || true
+          "$sdkmanager" --sdk_root="$ANDROID_HOME" 'platforms/android-37.0' 'build-tools/36.0.0'
       - run: npm ci --no-audit --no-fund
       - run: npm run mobile:sync
       - run: bash gradlew assembleDebug
