@@ -1,0 +1,122 @@
+name: Native studio builds
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, 'feat/native-packaging']
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    env:
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: npm test
+      - run: npm run typecheck
+      - run: npm run build
+
+  android:
+    runs-on: ubuntu-latest
+    env:
+      ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+      VITE_LUMACAST_API_URL: ${{ vars.LUMACAST_API_URL }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: android-actions/setup-android@v3
+      - name: Install Android build packages
+        shell: bash
+        run: |
+          sdkmanager_help="$(sdkmanager --help 2>&1)"
+          if [[ "$sdkmanager_help" == *'Android CLI will be used instead'* ]]; then
+            sdkmanager 'platforms/android-37.0' 'build-tools/36.0.0'
+          else
+            sdkmanager 'platforms;android-37.0' 'build-tools;36.0.0'
+          fi
+      - run: npm ci --no-audit --no-fund
+      - run: npm run mobile:sync
+      - run: bash gradlew assembleDebug
+        working-directory: apps/mobile/android
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LumaCast-Android-debug
+          path: apps/mobile/android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+  macos:
+    runs-on: macos-15
+    env:
+      VITE_LUMACAST_API_URL: ${{ vars.LUMACAST_API_URL }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: npm run test -w @lumacast/desktop
+      - run: npm run desktop:mac
+      - run: bash scripts/check-macos-dmg.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LumaCast-macOS
+          path: |
+            apps/desktop/release/*.dmg
+            apps/desktop/release/*.zip
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-latest
+    env:
+      VITE_LUMACAST_API_URL: ${{ vars.LUMACAST_API_URL }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: npm run test -w @lumacast/desktop
+      - run: npm run desktop:win
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LumaCast-Windows
+          path: |
+            apps/desktop/release/*.exe
+            apps/desktop/release/*.zip
+          if-no-files-found: error
+
+  linux:
+    runs-on: ubuntu-latest
+    env:
+      VITE_LUMACAST_API_URL: ${{ vars.LUMACAST_API_URL }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: npm run test -w @lumacast/desktop
+      - run: npm run desktop:linux
+      - run: bash scripts/check-linux-appimages.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LumaCast-Linux
+          path: |
+            apps/desktop/release/*.AppImage
+            apps/desktop/release/*.tar.gz
+          if-no-files-found: error

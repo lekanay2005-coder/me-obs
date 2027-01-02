@@ -1,0 +1,56 @@
+{
+  "name": "@lumacast/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "desktopName": "com.lumacast.studio.desktop",
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test test/*.test.cjs",
+    "package:mac": "electron-builder --mac dmg zip --arm64 --x64",
+    "package:win": "electron-builder --win nsis zip --x64 --arm64",
+    "package:linux": "electron-builder --linux AppImage tar.gz --x64 --arm64"
+  },
+  "build": {
+    "appId": "com.lumacast.studio",
+    "productName": "LumaCast Studio",
+    "files": [
+      "main.cjs",
+      "studio-server.cjs",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "../studio/dist",
+        "to": "studio"
+      }
+    ],
+    "directories": {
+      "output": "release"
+    },
+    "mac": {
+      "icon": "../studio/public/icons/studio-512.png",
+      "extendInfo": {
+        "NSMicrophoneUsageDescription": "LumaCast Studio uses the microphone when you start audio capture.",
+        "NSCameraUsageDescription": "LumaCast Studio uses the camera when you add a camera source."
+      }
+    },
+    "win": {
+      "icon": "../studio/public/icons/studio-512.png"
+    },
+    "linux": {
+      "icon": "../studio/public/icons/studio-512.png",
+      "category": "AudioVideo",
+      "executableName": "lumacast-studio",
+      "syncDesktopName": true
+    },
+    "artifactName": "LumaCast-Studio-${version}-${os}-${arch}.${ext}"
+  },
+  "dependencies": {
+    "sirv": "^3.0.2"
+  },
+  "devDependencies": {
+    "electron": "45.8.3",
+    "electron-builder": "^26.18.0"
+  }
+}

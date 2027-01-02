@@ -1,0 +1,5 @@
+{
+  "appId": "com.lumacast.studio",
+  "appName": "LumaCast Studio",
+  "webDir": "../studio/dist"
+}

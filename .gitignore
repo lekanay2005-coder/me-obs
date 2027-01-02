@@ -5,3 +5,8 @@ dist/
 .DS_Store
 .env
 .env.*
+apps/desktop/release/
+apps/mobile/android/.gradle/
+apps/mobile/android/local.properties
+apps/mobile/android/**/build/
+apps/mobile/android/app/src/main/assets/

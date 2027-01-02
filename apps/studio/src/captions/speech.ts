@@ -221,6 +221,7 @@ export class HttpRecognizer implements CaptionRecognizer {
   private sessionStartMs = 0;
   private mime = '';
   private chain: Promise<void> = Promise.resolve();
+  private requests: AbortController | null = null;
 
   constructor(opts: RecognizerOptions, cb: RecognizerCallbacks) {
     this.opts = opts;
@@ -239,9 +240,15 @@ export class HttpRecognizer implements CaptionRecognizer {
     if (!mime) throw new Error('This browser has no supported audio recording format for the HTTP recognizer.');
     this.mime = mime;
     this.stopped = false;
-    this.stream = await navigator.mediaDevices.getUserMedia({
+    this.requests = new AbortController();
+    const stream = await navigator.mediaDevices.getUserMedia({
       audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: false },
     });
+    if (this.stopped) {
+      for (const track of stream.getTracks()) track.stop();
+      return;
+    }
+    this.stream = stream;
     this.sessionStartMs = performance.now();
     const isLocal = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/i.test(url);
     this.cb.onStatus(`Listening over HTTP → ${isLocal ? 'local' : 'remote'} endpoint (${Math.round((this.opts.chunkMs ?? 3000) / 100) / 10} s chunks). Audio is sent to that endpoint only.`);
@@ -284,6 +291,7 @@ export class HttpRecognizer implements CaptionRecognizer {
   }
 
   private async sendChunk(blob: Blob, atMs: number): Promise<void> {
+    if (this.stopped) return;
     const url = (this.opts.httpUrl ?? '').trim();
     const headers: Record<string, string> = {
       'Content-Type': blob.type || this.mime,
@@ -293,8 +301,9 @@ export class HttpRecognizer implements CaptionRecognizer {
     if (this.opts.httpToken) headers.Authorization = `Bearer ${this.opts.httpToken}`;
     let res: Response;
     try {
-      res = await fetch(url, { method: 'POST', headers, body: blob });
+      res = await fetch(url, { method: 'POST', headers, body: blob, signal: this.requests?.signal });
     } catch {
+      if (this.stopped) return;
       this.cb.onError('The transcription endpoint could not be reached. Captions wait for the next chunk.', false);
       return;
     }
@@ -310,6 +319,7 @@ export class HttpRecognizer implements CaptionRecognizer {
       this.cb.onError('The transcription endpoint did not return JSON with a "text" field.', false);
       return;
     }
+    if (this.stopped) return;
     const text = typeof data.text === 'string' ? data.text.trim() : '';
     if (!text) return;
     const confidence = typeof data.confidence === 'number' ? data.confidence : null;
@@ -326,6 +336,8 @@ export class HttpRecognizer implements CaptionRecognizer {
   stop(): void {
     if (this.stopped) return;
     this.stopped = true;
+    this.requests?.abort();
+    this.requests = null;
     if (this.chunkTimer) {
       clearTimeout(this.chunkTimer);
       this.chunkTimer = null;

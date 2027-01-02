@@ -12,8 +12,13 @@
     "build": "npm run build -w @lumacast/studio",
     "preview": "npm run preview -w @lumacast/studio",
     "typecheck": "npm run typecheck -w @lumacast/captions && npm run typecheck -w @lumacast/bible && npm run typecheck -w @lumacast/studio && npm run typecheck -w @lumacast/api",
-    "test": "npm run test -w @lumacast/studio && npm run test -w @lumacast/api",
+    "test": "npm run test -w @lumacast/studio && npm run test -w @lumacast/api && npm run test -w @lumacast/desktop",
     "api:dry-run": "npm run dry-run -w @lumacast/api",
-    "api:smoke": "npm run smoke -w @lumacast/api"
+    "api:smoke": "npm run smoke -w @lumacast/api",
+    "mobile:sync": "npm run build && npm run android:sync -w @lumacast/mobile",
+    "desktop:start": "npm run build && npm run start -w @lumacast/desktop",
+    "desktop:mac": "npm run build && npm run package:mac -w @lumacast/desktop",
+    "desktop:win": "npm run build && npm run package:win -w @lumacast/desktop",
+    "desktop:linux": "npm run build && npm run package:linux -w @lumacast/desktop"
   }
 }

@@ -27,6 +27,12 @@ function StripCard(props: { strip: StripView; channels: number }) {
           <button className={`btn btn-mini ${strip.solo ? 'btn-ok' : ''}`} onClick={() => set('solo', !strip.solo)} title="Solo this channel">Solo</button>
         </div>
       </div>
+      <label className="field">
+        <span>Capture channel</span>
+        <select value={strip.sourceChannel} onChange={(e) => studio.setChannelRoute(i, Number(e.target.value))}>
+          {Array.from({ length: channels }, (_, channel) => <option key={channel} value={channel}>Channel {channel + 1}</option>)}
+        </select>
+      </label>
       <Slider compact label="Fader" value={strip.volumeDb} min={-40} max={12} step={0.5} onChange={(v) => set('volumeDb', v)} format={(v) => `${formatDb(v)} dB`} />
       <Slider compact label="Pan" value={strip.pan} min={-1} max={1} step={0.05} onChange={(v) => set('pan', v)} format={(v) => (v === 0 ? 'C' : v < 0 ? `L${Math.round(-v * 100)}` : `R${Math.round(v * 100)}`)} />
 
@@ -123,7 +129,8 @@ export function AudioView() {
         )}
         {running && (
           <p className="muted small">
-            {a.channels} input channel{a.channels === 1 ? '' : 's'} · {Math.round(a.sampleRate)} Hz · target {a.channels === 2 ? 'stereo main L/R' : 'multichannel'}
+            Browser engine · {a.channels} input channel{a.channels === 1 ? '' : 's'} · {Math.round(a.sampleRate)} Hz
+            {studio.audio.capabilities?.channelCountSource === 'assumed' ? ' · channel count assumed by browser' : ''}
           </p>
         )}
         <div className="meter-panel">
@@ -155,9 +162,8 @@ export function AudioView() {
           </div>
         )}
         <Note>
-          Stereo capture, routing, recording and the AI engineer work offline on this computer. Multichannel capture above stereo
-          depends on the browser and the device driver. Common USB mixers such as the XR18 expose their main L/R pair here;
-          for XR18 channel recording, route Main L/R into an audio interface or use the XR18 USB channels 1/2.
+          Capture channel selection routes the channels exposed by the browser to each strip. Multichannel capture depends
+          on the browser and device driver. The XR18 may expose only a stereo pair here. Native 18-channel capture is not available in this build.
         </Note>
       </Panel>
     </div>

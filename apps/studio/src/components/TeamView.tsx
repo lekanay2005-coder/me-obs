@@ -211,6 +211,7 @@ function CloudPanel() {
           </div>
           {cloud.error && <Note tone="warn">{cloud.error}</Note>}
           {cloud.syncedAt && <span className="muted small">Last sync: {new Date(cloud.syncedAt).toLocaleString()}</span>}
+          <span className="muted small">Workspace and events refresh every 15 seconds while this window is visible.</span>
 
           {cloud.workspaces.length > 0 && (
             <label className="field">
@@ -677,6 +678,10 @@ export function TeamView() {
                     </div>
                     <div className="row-actions">
                       <button className="btn btn-mini btn-primary" onClick={() => studio.applyEvent(ev.id)}>Load settings</button>
+                      {!!ev.sharedScenes?.length && <button className="btn btn-mini" title="Refresh shared text layers on this device" onClick={() => studio.importEventScenes(ev.id)}>Sync text scenes</button>}
+                      {canManageEvents && (
+                        <button className="btn btn-mini" onClick={() => studio.publishEventScenes(ev.id)}>Publish text scenes</button>
+                      )}
                       {canManageEvents && (
                         <button className="btn btn-mini btn-danger" onClick={() => void studio.deleteEvent(ev.id)}>Delete</button>
                       )}

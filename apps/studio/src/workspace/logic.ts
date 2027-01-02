@@ -110,6 +110,8 @@ export interface RecordingPlan {
 }
 
 export interface EventConfig {
+  /** Portable text-only scene layouts published with an event. Media stays local. */
+  sharedScenes?: import('../video/scenes').Scene[];
   id: string;
   name: string;
   /** Local date, YYYY-MM-DD. */

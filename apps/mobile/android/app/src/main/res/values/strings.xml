@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">LumaCast Studio</string>
+    <string name="title_activity_main">LumaCast Studio</string>
+    <string name="package_name">com.lumacast.studio</string>
+    <string name="custom_url_scheme">com.lumacast.studio</string>
+</resources>

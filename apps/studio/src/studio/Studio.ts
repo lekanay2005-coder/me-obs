@@ -20,6 +20,7 @@ import { uid } from '../lib/id';
 import { normalizeRect, addScene as addSceneOp, createSource, createTextSource, defaultScenes, deleteScene as deleteSceneOp, duplicateScene as duplicateSceneOp, moveSource as moveSourceOp, removeSource as removeSourceOp, renameScene as renameSceneOp, updateSource as updateSourceOp, type Scene, type Source, type TransitionType } from '../video/scenes';
 import { MediaRegistry } from '../video/media';
 import { drawProgramFrame } from '../video/compositor';
+import { importSharedScenes, readSharedScenes, snapshotTextScenes } from '../video/sharedScenes';
 import { ClipRecorder, AUDIO_MIME_CANDIDATES, VIDEO_MIME_CANDIDATES, extensionForMime } from '../recording/recorder';
 import { deleteRecording as deleteRecordingDb, downloadBlob, getRecordingBlob, listRecordings, saveRecording, type RecordingCategory } from '../recording/manager';
 import { StreamManager } from '../streaming/manager';
@@ -43,6 +44,7 @@ const EVENTS_KEY = 'lumacast.events.v1';
 const CAPTIONS_KEY = 'lumacast.captions.v1';
 const BIBLE_KEY = 'lumacast.bible.v1';
 const CLOUD_KEY = 'lumacast.cloud.v1';
+const SHARED_SCENES_KEY = 'lumacast.shared-scenes.v1';
 
 interface SavedCaptionPrefs {
   enabled?: boolean;
@@ -157,9 +159,11 @@ export class Studio {
   private scriptureFadeTimer: ReturnType<typeof setTimeout> | null = null;
   /** Cloud session token. Kept only for the configured API and removed on sign-out. */
   private cloudToken = '';
+  private backgroundSyncPending = false;
 
   constructor() {
-    const scenes = defaultScenes();
+    this.audio.onInputEnded(() => { void this.handleInputEnded(); });
+    const scenes = [...defaultScenes(), ...readSharedScenes(loadJson<unknown>(SHARED_SCENES_KEY, []))];
     const settings = loadJson<Settings>(SETTINGS_KEY, {});
     const capPrefs = loadJson<SavedCaptionPrefs>(CAPTIONS_KEY, {});
     const bibPrefs = loadJson<SavedBiblePrefs>(BIBLE_KEY, {});
@@ -293,6 +297,7 @@ export class Studio {
   private setState(patch: Partial<StudioState> | ((s: StudioState) => Partial<StudioState>)): void {
     const p = typeof patch === 'function' ? patch(this.state) : patch;
     this.state = { ...this.state, ...p };
+    if (p.scenes) saveJson(SHARED_SCENES_KEY, snapshotTextScenes(p.scenes.filter((scene) => scene.id.startsWith('shared_'))));
     for (const cb of this.listeners) cb();
   }
 
@@ -331,6 +336,11 @@ export class Studio {
     const localEvents = cloudMode ? [] : loadJson<EventConfig[]>(EVENTS_KEY, []);
     this.setState({ hardware, profileId, workspace: localWorkspace, events: localEvents, programSize: sizeFor(profileId) });
     await this.refreshDevices();
+    navigator.mediaDevices?.addEventListener('devicechange', () => { void this.refreshDevices(); });
+    window.setInterval(() => { void this.refreshVisibleWorkspace(); }, 15000);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') void this.refreshVisibleWorkspace();
+    });
     await this.refreshRecordings();
     await this.refreshEpisodes();
     await this.refreshStorage();
@@ -422,6 +432,18 @@ export class Studio {
     if (frame.timeMs - this.lastAiAtMs < profile.aiIntervalMs && frame.timeMs >= this.lastAiAtMs) return;
     this.lastAiAtMs = frame.timeMs;
     this.engineer.ingest(frame);
+  }
+
+  private async handleInputEnded(): Promise<void> {
+    await this.stopAudio();
+    const error = 'Audio input disconnected. Reconnect the device, select it again and restart the engine.';
+    this.setState((s) => ({ audio: { ...s.audio, status: 'error', error } }));
+    this.notify(error, 'error');
+    await this.refreshDevices();
+  }
+
+  setChannelRoute(index: number, sourceChannel: number): void {
+    if (this.audio.setChannelRoute(index, sourceChannel)) this.syncAudioState();
   }
 
   async stopAudio(): Promise<void> {
@@ -1201,15 +1223,16 @@ export class Studio {
     if (this.state.captions.listening) return;
     const c = this.state.captions;
     const sessionStart = performance.now();
-    const rec = createRecognizer(
+    const rec: CaptionRecognizer = createRecognizer(
       c.source,
       { language: c.language, mode: c.mode, httpUrl: c.httpUrl, httpToken: this.captionHttpToken, chunkMs: 3000 },
       {
-        onEvent: (ev) => this.onCaptionEvent(ev),
+        onEvent: (ev) => { if (this.captionRecognizer === rec) this.onCaptionEvent(ev); },
         onStatus: (status) => {
-          if (this.state.captions.listening) this.setCaption({ status });
+          if (this.captionRecognizer === rec && this.state.captions.listening) this.setCaption({ status });
         },
         onError: (message, fatal) => {
+          if (this.captionRecognizer !== rec) return;
           this.setCaption({ limitation: message, error: message });
           this.notify(message, fatal ? 'error' : 'warn');
           if (fatal) this.stopCaptions();
@@ -1230,6 +1253,7 @@ export class Studio {
     try {
       await rec.start();
     } catch (err) {
+      if (this.captionRecognizer !== rec) return;
       const message = err instanceof Error ? err.message : String(err);
       this.captionRecognizer = null;
       if (this.captionTick) {
@@ -2036,6 +2060,30 @@ export class Studio {
     if (!this.state.cloud.error) this.notify('Workspace synced from the server.');
   }
 
+  /** Refresh shared workspace and event data while the studio is visible. */
+  private async refreshVisibleWorkspace(): Promise<void> {
+    const cloud = this.state.cloud;
+    const workspace = this.state.workspace;
+    if (document.visibilityState !== 'visible' || cloud.mode !== 'cloud' || !cloud.signedIn ||
+      !cloud.workspaceId || cloud.busy || this.backgroundSyncPending) return;
+    this.backgroundSyncPending = true;
+    try {
+      const payload = await this.cloudApi().getWorkspace(cloud.workspaceId);
+      if (this.state.cloud.mode !== 'cloud' || !this.state.cloud.signedIn ||
+        this.state.cloud.workspaceId !== cloud.workspaceId || this.state.cloud.busy || this.state.workspace !== workspace) return;
+      const mapped = mapCloudWorkspace(payload);
+      const invitations = mapped.workspace.invitations.map((inv) => ({
+        ...inv, code: inv.code || workspace?.invitations.find((old) => old.id === inv.id)?.code || '',
+      }));
+      this.setState((s) => ({ workspace: { ...mapped.workspace, invitations }, events: mapped.events,
+        cloud: { ...s.cloud, syncedAt: Date.now(), error: null } }));
+    } catch {
+      // Keep the last successful workspace visible while the connection is unavailable.
+    } finally {
+      this.backgroundSyncPending = false;
+    }
+  }
+
   async cloudCreateWorkspace(name: string): Promise<void> {
     const clean = name.trim();
     if (!clean) {
@@ -2374,6 +2422,18 @@ export class Studio {
   }
 
   /** Apply an event's saved settings to the local session. Never starts cameras or microphones by itself. */
+  publishEventScenes(id: string): void {
+    void this.updateEvent(id, { sharedScenes: snapshotTextScenes(this.state.scenes) });
+  }
+
+  importEventScenes(id: string): void {
+    const shared = readSharedScenes(this.state.events.find((event) => event.id === id)?.sharedScenes);
+    if (!shared?.length) return;
+    const scenes = importSharedScenes(this.state.scenes, shared, id);
+    this.setState({ scenes });
+    this.notify(`Synced ${shared.length} shared text scene layouts. Local media was retained.`);
+  }
+
   applyEvent(id: string): void {
     const ev = this.state.events.find((e) => e.id === id);
     if (!ev) return;

@@ -13,6 +13,27 @@ a Bible scripture library, local recording, a multi-destination streaming manage
 
 ## Quick start
 
+### Responsive studio and device sync
+
+Android and macOS packaging projects are included. See [Native builds](docs/NATIVE_BUILDS.md)
+for local commands, the GitHub Actions workflow and current limitations. Native installers
+require the platform toolchains and have not been verified on physical devices.
+
+The studio has a warm, responsive console with expandable desktop navigation and a bottom
+navigation bar on phones. The production build includes a web-app manifest and offline shell.
+Serve `apps/studio/dist` over HTTPS to use **Install options** on Android or Mac. This produces
+an installable web app, and does not produce an APK or macOS `.dmg` installer.
+
+For shared testing, deploy the existing Cloudflare API and open **Team & Events → Cloud mode**
+on both devices using the same workspace. Workspace and event data refresh every 15 seconds
+while the app is visible. To share a scene layout, publish an event's **text scenes** from
+the desktop, then select **Sync text scenes** on the other device. This explicit action refreshes
+the shared text layers and retains locally attached media. Cameras, device selections, video,
+recordings and live output remain local. Sync does not start devices or broadcasts.
+
+Native installers, hosted deployment and real two-device testing require additional build and
+hosting environments. No public download URLs are included in this source tree.
+
 ```bash
 npm install
 npm run dev          # http://localhost:3000  (also works on the chat preview URL)
@@ -99,6 +120,10 @@ dev server. It does not mean physical hardware was tested.
   publish package → upload in Spotify for Creators or an RSS host. RSS feed generation is not built.
 
 ## Architecture
+
+The browser capture engine exposes its active capabilities and supports per-strip capture-channel routing.
+See [Audio engine development and hardware verification](docs/AUDIO_ENGINE.md) for the integration boundary,
+browser limits and XR18 verification procedure. Native capture remains unimplemented.
 
 ```
 apps/studio   React 19 + TypeScript + Vite browser studio (the production engine)

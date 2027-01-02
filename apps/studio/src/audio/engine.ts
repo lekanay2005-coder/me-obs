@@ -12,6 +12,7 @@
 import type { AdjustableParam, AnalysisFrame, BandName, ParamView } from './types';
 import type { Profile } from '../profiles';
 import { clamp } from '../lib/format';
+import { defaultChannelRoutes, validChannelRoute, watchInputEnded, type AudioCapabilities, type CaptureEngine } from './capabilities';
 
 export const DEFAULT_PARAMS: ParamView = {
   inputGainDb: 0,
@@ -29,6 +30,7 @@ export const DEFAULT_PARAMS: ParamView = {
 
 export interface StripView {
   index: number;
+  sourceChannel: number;
   params: ParamView;
   volumeDb: number;
   pan: number;
@@ -67,6 +69,7 @@ interface StripNodes {
 
 interface Strip {
   index: number;
+  sourceChannel: number;
   params: ParamView;
   volumeDb: number;
   pan: number;
@@ -103,7 +106,7 @@ function toFrame(d: Record<string, unknown>): AnalysisFrame {
   };
 }
 
-export class AudioEngine {
+export class AudioEngine implements CaptureEngine<InputSelection, Profile> {
   ctx: AudioContext | null = null;
   private mode: 'live' | 'test' | null = null;
   private sourceStream: MediaStream | null = null;
@@ -131,6 +134,14 @@ export class AudioEngine {
   private frameListeners = new Set<(f: AnalysisFrame) => void>();
   private meterListeners = new Set<(m: MasterMeter) => void>();
   private profile: Profile | null = null;
+  capabilities: AudioCapabilities | null = null;
+  private endedListeners = new Set<() => void>();
+  private detachEnded: (() => void) | null = null;
+
+  onInputEnded(cb: () => void): () => void {
+    this.endedListeners.add(cb);
+    return () => this.endedListeners.delete(cb);
+  }
 
   onFrame(cb: (f: AnalysisFrame) => void): () => void {
     this.frameListeners.add(cb);
@@ -185,10 +196,13 @@ export class AudioEngine {
         if (!track) throw new Error('The selected input gave no audio track.');
         const settings = track.getSettings() as MediaTrackSettings & { channelCount?: number };
         channels = clamp(Math.round(settings.channelCount || 2), 1, profile.maxChannels);
+        this.capabilities = { backend: 'browser', inputChannels: channels, sampleRate: ctx.sampleRate,
+          channelCountSource: settings.channelCount ? 'reported' : 'assumed' };
         this.sourceNode = ctx.createMediaStreamSource(stream);
         this.mode = 'live';
       } else {
         channels = 2;
+        this.capabilities = { backend: 'browser', inputChannels: channels, sampleRate: ctx.sampleRate, channelCountSource: 'generated' };
         this.testNodes = this.buildTestSignal(ctx);
         this.sourceNode = this.testNodes.out;
         this.mode = 'test';
@@ -209,7 +223,12 @@ export class AudioEngine {
       this.inputGain = ctx.createGain();
       this.inputGain.gain.value = Math.pow(10, this.inputGainDb / 20);
       srcNode.connect(this.rawAnalyser);
-      this.rawAnalyser.connect(this.inputGain);
+      // Analyse a separate branch so the stereo analyser cannot downmix capture before routing.
+      const analysisSink = ctx.createGain();
+      analysisSink.gain.value = 0;
+      this.rawAnalyser.connect(analysisSink);
+      analysisSink.connect(ctx.destination);
+      srcNode.connect(this.inputGain);
 
       if (this.mode === 'live') {
         this.rawDest = ctx.createMediaStreamDestination();
@@ -225,7 +244,7 @@ export class AudioEngine {
       this.masterSum.channelInterpretation = 'speakers';
 
       this.strips = [];
-      for (let i = 0; i < channels; i++) {
+      for (const i of defaultChannelRoutes(channels)) {
         const strip = this.createStrip(ctx, i);
         this.splitter.connect(strip.nodes.input, i);
         strip.nodes.out.connect(this.masterSum);
@@ -288,6 +307,14 @@ export class AudioEngine {
       this.podcastGain.connect(this.podcastDest);
 
       if (ctx.state === 'suspended') await ctx.resume();
+      if (this.sourceStream) {
+        const stream = this.sourceStream;
+        const track = stream.getAudioTracks()[0];
+        if (!track || track.readyState === 'ended') throw new Error('The audio input disconnected while starting.');
+        this.detachEnded = watchInputEnded(track, () => {
+          if (this.sourceStream === stream) for (const cb of this.endedListeners) cb();
+        });
+      }
       this.applyAllStrips();
     } catch (err) {
       await this.close();
@@ -351,6 +378,7 @@ export class AudioEngine {
 
     return {
       index,
+      sourceChannel: index,
       params: { ...DEFAULT_PARAMS },
       volumeDb: 0,
       pan: 0,
@@ -508,6 +536,7 @@ export class AudioEngine {
     const anySolo = this.strips.some((s) => s.solo);
     return this.strips.map((s) => ({
       index: s.index,
+      sourceChannel: s.sourceChannel,
       params: { ...s.params, inputGainDb: this.inputGainDb },
       volumeDb: s.volumeDb,
       pan: s.pan,
@@ -520,6 +549,17 @@ export class AudioEngine {
   setMasterVolumeDb(db: number): void {
     this.masterVolumeDb = clamp(db, -60, 12);
     this.ramp(this.masterGain?.gain, Math.pow(10, this.masterVolumeDb / 20), 0.05);
+  }
+
+  /** Route a strip from an available capture channel without rebuilding the graph. */
+  setChannelRoute(index: number, sourceChannel: number): boolean {
+    const strip = this.strips[index];
+    if (!strip || !this.splitter || !validChannelRoute(sourceChannel, this.channelCount)) return false;
+    if (strip.sourceChannel === sourceChannel) return true;
+    this.splitter.disconnect(strip.nodes.input, strip.sourceChannel);
+    this.splitter.connect(strip.nodes.input, sourceChannel);
+    strip.sourceChannel = sourceChannel;
+    return true;
   }
 
   setMonitoring(enabled: boolean): void {
@@ -566,6 +606,9 @@ export class AudioEngine {
   }
 
   async close(): Promise<void> {
+    this.detachEnded?.();
+    this.detachEnded = null;
+    this.capabilities = null;
     try {
       this.testNodes?.stop();
     } catch {

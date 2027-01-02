@@ -13,6 +13,7 @@ import { PodcastView } from './components/PodcastView';
 import { CaptionsView } from './components/CaptionsView';
 import { BibleView } from './components/BibleView';
 import { TeamView } from './components/TeamView';
+import { InstallOptions } from './components/InstallOptions';
 
 const TABS: { id: TabId; label: string }[] = [
   { id: 'produce', label: 'Produce' },
@@ -25,6 +26,44 @@ const TABS: { id: TabId; label: string }[] = [
   { id: 'bible', label: 'Bible' },
   { id: 'team', label: 'Team & Events' },
 ];
+
+const SECTION_ICONS: Record<TabId, string> = {
+  produce: 'M3 5h18v14H3z M8 5v14 M8 10h13',
+  audio: 'M3 12h3l2-7 4 14 3-10 2 5h4',
+  ai: 'M12 3l2.4 6.6L21 12l-6.6 2.4L12 21l-2.4-6.6L3 12l6.6-2.4z',
+  stream: 'M12 12h.01 M8 8a6 6 0 0 0 0 8 M16 8a6 6 0 0 1 0 8 M5 5a10 10 0 0 0 0 14 M19 5a10 10 0 0 1 0 14',
+  record: 'M12 4a8 8 0 1 0 0 16 8 8 0 0 0 0-16 M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8',
+  podcast: 'M9 6a3 3 0 0 1 6 0v6a3 3 0 0 1-6 0z M5 11v1a7 7 0 0 0 14 0v-1 M12 19v3',
+  captions: 'M3 5h18v14H3z M10 10H8v4h2 M17 10h-2v4h2',
+  bible: 'M3 5c4-1 7 0 9 2 2-2 5-3 9-2v14c-4-1-7 0-9 2-2-2-5-3-9-2z M12 7v14',
+  team: 'M9 4a4 4 0 1 0 0 8 4 4 0 0 0 0-8 M2 20v-2c0-3 3-5 7-5s7 2 7 5v2 M17 5a4 4 0 0 1 0 8 M19 15c2 1 3 2 3 5',
+};
+
+function SectionIcon({ id }: { id: TabId }) {
+  return <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={SECTION_ICONS[id]} /></svg>;
+}
+
+function StudioHeading({ tab, onNavigate }: { tab: TabId; onNavigate: (tab: TabId) => void }) {
+  const section = TABS.find((item) => item.id === tab)!;
+  return (
+    <section className="studio-heading" aria-label={`${section.label} workspace`}>
+      <div className="heading-art" aria-hidden="true">
+        <svg viewBox="0 0 420 110" preserveAspectRatio="none">
+          {Array.from({ length: 12 }, (_, i) => <path key={i} d={`M0 ${44 + i * 3} C 70 ${10 + i * 4}, 108 ${108 - i * 3}, 185 ${48 + i * 2} S 290 ${-30 + i * 7}, 420 ${35 + i * 5}`} />)}
+        </svg>
+      </div>
+      <div className="heading-content">
+        <div className="heading-kicker"><span className="signal-dot" /> Studio workspace</div>
+        <h1>{tab === 'produce' ? 'Production desk' : section.label}</h1>
+        <p>{tab === 'produce' ? 'Prepare scenes, preview sources and take your program live.' : 'Manage your studio tools and settings.'}</p>
+      </div>
+      {tab === 'produce' && <div className="heading-actions">
+        <button className="btn" onClick={() => onNavigate('audio')}><SectionIcon id="audio" /> Audio</button>
+        <button className="btn" onClick={() => onNavigate('record')}><SectionIcon id="record" /> Recording</button>
+      </div>}
+    </section>
+  );
+}
 
 function Toast(props: { notice: Notice }) {
   const { notice } = props;
@@ -99,6 +138,7 @@ export default function App() {
           </div>
         </div>
         <div className="topbar-right">
+          <InstallOptions />
           <label className="profile-select" title={PROFILES[s.profileId].summary}>
             <span className="muted small">Profile</span>
             <select value={s.profileId} onChange={(e) => studio.setProfile(e.target.value as ProfileId)}>
@@ -117,14 +157,15 @@ export default function App() {
 
       <nav className="tabs" aria-label="Studio sections">
         {TABS.map((t) => (
-          <button key={t.id} className={`tab ${s.tab === t.id ? 'tab-on' : ''}`} onClick={() => studio.setTab(t.id)}>
-            {t.label}
+          <button key={t.id} className={`tab ${s.tab === t.id ? 'tab-on' : ''}`} aria-current={s.tab === t.id ? 'page' : undefined} aria-label={t.label} title={t.label} onClick={() => studio.setTab(t.id)}>
+            <SectionIcon id={t.id} /><span className="tab-label">{t.label}</span>
             {tabBadge(t.id)}
           </button>
         ))}
       </nav>
 
       <main className="main">
+        <StudioHeading tab={s.tab} onNavigate={(tab) => studio.setTab(tab)} />
         <div className={s.tab === 'produce' ? '' : 'hidden'}>
           <ProduceView />
         </div>
